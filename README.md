@@ -14,5 +14,5 @@ The patched firmware and the App Loader. [Get them at FMC](https://fmc.tools/fir
 
 ## AI Usage
 
-This application has been written with Gemini Antigravity.
+This application has been written with Google Antigravity.
 
