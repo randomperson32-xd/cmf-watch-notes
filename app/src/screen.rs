@@ -10,8 +10,8 @@
 //!   only (never auto-capitalizes) and in-place preview updates.
 
 use crate::model::{
-    floor_char_boundary, Filter, Model, Note, NoteColor, NoteKind, NoteLabel, Settings, StrBuf,
-    UiPalette, APP_VERSION, BLOB_MAX, MAX_CHECK_ITEMS, MAX_NOTES, MAX_TEMPLATES,
+    floor_char_boundary, format_time, Filter, Model, Note, NoteColor, NoteKind, Settings, StrBuf,
+    UiPalette, APP_VERSION, BLOB_MAX, MAX_CHECK_ITEMS, MAX_LABELS, MAX_NOTES, MAX_TEMPLATES,
 };
 use cmf_wp2_app::lv::*;
 use cmf_wp2_app::stock::{self, BLACK, CIRCLE, PRESSED, SCREEN, WHITE};
@@ -187,13 +187,15 @@ fn render_note_card(
     b: &mut Batch,
     flush: &mut Flush,
     parent: Obj,
+    m: &Model,
     note: &Note,
     pal: UiPalette,
-    show_labels: bool,
 ) -> Result<Obj, LvError> {
+    let show_prev = m.settings.show_previews;
+    let card_h = if show_prev { HOME_CARD_H } else { 72 };
     room(b, flush)?;
     let card = b.create(Class::Obj, parent)?;
-    b.size(card, CARD_W, HOME_CARD_H)?;
+    b.size(card, CARD_W, card_h)?;
     b.style(card, Prop::BgColor, 0, pal.card_bg(note.color))?;
     b.style(card, Prop::BgOpa, 0, 255)?;
     b.style(card, Prop::BgColor, PRESSED, pal.card_pressed(note.color))?;
@@ -208,7 +210,7 @@ fn render_note_card(
 
     // Left color accent bar
     let bar = b.create(Class::Obj, card)?;
-    b.size(bar, 10, HOME_CARD_H - 32)?;
+    b.size(bar, 10, card_h - 28)?;
     b.align(bar, Align::LeftMid, 16, 0)?;
     b.style(bar, Prop::BgColor, 0, pal.card_accent(note.color))?;
     b.style(bar, Prop::BgOpa, 0, 255)?;
@@ -224,7 +226,11 @@ fn render_note_card(
     b.style(t, Prop::TextAlign, 0, 1)?;
     b.style(t, Prop::TextColor, 0, if note.title().trim().is_empty() { pal.muted } else { pal.text })?;
     b.text(t, note.display_title())?;
-    b.align(t, Align::TopLeft, 38, 16)?;
+    if show_prev {
+        b.align(t, Align::TopLeft, 38, 16)?;
+    } else {
+        b.align(t, Align::LeftMid, 38, 0)?;
+    }
     b.flags(t, &[], &[Flag::Clickable, Flag::Scrollable])?;
 
     // Optional PIN badge at top-right
@@ -233,26 +239,37 @@ fn render_note_card(
         b.style(pin, Prop::TextFont, 0, F24 as i32)?;
         b.style(pin, Prop::TextColor, 0, pal.card_accent(note.color))?;
         b.text(pin, "PIN")?;
-        b.align(pin, Align::TopRight, -20, 20)?;
+        if show_prev {
+            b.align(pin, Align::TopRight, -20, 20)?;
+        } else {
+            b.align(pin, Align::RightMid, -20, 0)?;
+        }
         b.flags(pin, &[], &[Flag::Clickable, Flag::Scrollable])?;
     }
 
-    // Preview line (optional [LABEL] prefix + body snippet or checklist progress)
-    let raw_prev = note.preview();
-    let mut prev = StrBuf::<72>::new();
-    if show_labels && note.label != NoteLabel::None {
-        prev.push_str(note.label.short_tag());
+    // Optional preview line ([Label] prefix + body snippet or checklist progress)
+    if show_prev {
+        let raw_prev = note.preview();
+        let mut prev = StrBuf::<72>::new();
+        if m.settings.exp_labels && note.label > 0 {
+            let lname = m.label_name(note.label);
+            if !lname.is_empty() {
+                prev.push_byte(b'[');
+                prev.push_str(lname);
+                prev.push_str("] ");
+            }
+        }
+        prev.push_str(raw_prev.as_str());
+        let p = b.create(Class::Label, card)?;
+        b.size(p, CARD_W - 60, 30)?;
+        b.long_mode(p, LongMode::Dot)?;
+        b.style(p, Prop::TextFont, 0, F24 as i32)?;
+        b.style(p, Prop::TextAlign, 0, 1)?;
+        b.style(p, Prop::TextColor, 0, pal.muted)?;
+        b.text(p, prev.as_str())?;
+        b.align(p, Align::BottomLeft, 38, -16)?;
+        b.flags(p, &[], &[Flag::Clickable, Flag::Scrollable])?;
     }
-    prev.push_str(raw_prev.as_str());
-    let p = b.create(Class::Label, card)?;
-    b.size(p, CARD_W - 60, 30)?;
-    b.long_mode(p, LongMode::Dot)?;
-    b.style(p, Prop::TextFont, 0, F24 as i32)?;
-    b.style(p, Prop::TextAlign, 0, 1)?;
-    b.style(p, Prop::TextColor, 0, pal.muted)?;
-    b.text(p, prev.as_str())?;
-    b.align(p, Align::BottomLeft, 38, -16)?;
-    b.flags(p, &[], &[Flag::Clickable, Flag::Scrollable])?;
 
     Ok(card)
 }
@@ -316,7 +333,7 @@ pub fn page_view(b: &mut Batch, flush: &mut Flush, m: &Model) -> Result<PageView
     } else {
         for (k, &idx) in order[..n.min(MAX_VISIBLE_CARDS)].iter().enumerate() {
             let note = &m.notes[idx];
-            let card = render_note_card(b, flush, page, note, pal, m.settings.exp_labels)?;
+            let card = render_note_card(b, flush, page, m, note, pal)?;
             v.cards[k] = card;
             v.note_ids[k] = note.id;
             v.count = k + 1;
@@ -380,7 +397,7 @@ pub fn home_view(
     flush: &mut Flush,
     m: &Model,
     filter: Filter,
-    label_filter: NoteLabel,
+    label_filter: u8,
     search: &str,
     on_page: bool,
 ) -> Result<HomeView, LvError> {
@@ -452,13 +469,19 @@ pub fn home_view(
             search_btn = btn;
         }
         if s.exp_labels {
-            let active = label_filter != NoteLabel::None;
+            let active = label_filter != 0;
+            let pill_txt = if active {
+                let n = m.label_name(label_filter);
+                if n.is_empty() { "Lbl:All" } else { n }
+            } else {
+                "Lbl:All"
+            };
             let (btn, _) = pill_btn(
                 b,
                 erow,
                 114,
                 38,
-                label_filter.filter_pill(),
+                pill_txt,
                 if active { pal.accent } else { pal.surface },
                 pal.surface_pressed,
                 if active { pal.accent_fg } else { pal.text },
@@ -523,7 +546,7 @@ pub fn home_view(
         count: 0,
     };
 
-    let active_label = if s.exp_labels { label_filter } else { NoteLabel::None };
+    let active_label = if s.exp_labels { label_filter } else { 0 };
     let (order, n) = m.query_indices(filter, active_label, active_search);
     if n == 0 {
         room(b, flush)?;
@@ -554,7 +577,7 @@ pub fn home_view(
     } else {
         for (k, &idx) in order[..n.min(MAX_VISIBLE_CARDS)].iter().enumerate() {
             let note = &m.notes[idx];
-            let card = render_note_card(b, flush, page, note, pal, m.settings.exp_labels)?;
+            let card = render_note_card(b, flush, page, m, note, pal)?;
             v.cards[k] = card;
             v.note_ids[k] = note.id;
             v.count = k + 1;
@@ -716,6 +739,9 @@ pub struct SettingsView {
     pub auto_caps_btn: Obj,
     pub haptics_btn: Obj,
     pub screen_on_btn: Obj,
+    pub time_fmt_btn: Obj,
+    pub confirm_del_btn: Obj,
+    pub previews_btn: Obj,
     pub templates_btn: Obj,
     pub reset_tmpl_btn: Obj,
     pub clear_notes_btn: Obj,
@@ -814,6 +840,9 @@ pub fn settings_view(b: &mut Batch, flush: &mut Flush, m: &Model) -> Result<Sett
     let auto_caps_btn = setting_row(b, flush, page, "Auto-Caps", if s.auto_caps { "On" } else { "Off" }, pal.accent, pal)?;
     let haptics_btn = setting_row(b, flush, page, "Haptics", if s.haptics { "On" } else { "Off" }, pal.accent, pal)?;
     let screen_on_btn = setting_row(b, flush, page, "Keep Awake", if s.keep_screen_on { "On" } else { "Off" }, pal.accent, pal)?;
+    let time_fmt_btn = setting_row(b, flush, page, "Time Format", if s.time_12h { "12h" } else { "24h" }, pal.accent, pal)?;
+    let confirm_del_btn = setting_row(b, flush, page, "Confirm Del", if s.confirm_delete { "On" } else { "Off" }, pal.accent, pal)?;
+    let previews_btn = setting_row(b, flush, page, "Previews", if s.show_previews { "On" } else { "Off" }, pal.accent, pal)?;
 
     let mut tcnt = StrBuf::<8>::new();
     tcnt.push_usize(m.template_count);
@@ -882,6 +911,9 @@ pub fn settings_view(b: &mut Batch, flush: &mut Flush, m: &Model) -> Result<Sett
         auto_caps_btn,
         haptics_btn,
         screen_on_btn,
+        time_fmt_btn,
+        confirm_del_btn,
+        previews_btn,
         templates_btn,
         reset_tmpl_btn,
         clear_notes_btn,
@@ -891,7 +923,7 @@ pub fn settings_view(b: &mut Batch, flush: &mut Flush, m: &Model) -> Result<Sett
 }
 
 // ---------------------------------------------------------------------------
-// 2c. ExperimentalView — Hidden Toggles (Quick Search, Labels, Archive)
+// 2c. ExperimentalView — Hidden Toggles + Manage Labels Submenu
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
@@ -899,7 +931,12 @@ pub struct ExperimentalView {
     pub root: Obj,
     pub search_btn: Obj,
     pub labels_btn: Obj,
+    pub manage_labels_btn: Obj,
     pub archive_btn: Obj,
+    pub timestamps_btn: Obj,
+    pub duplicate_btn: Obj,
+    pub check_reset_btn: Obj,
+    pub word_count_btn: Obj,
     pub back_btn: Obj,
 }
 
@@ -916,12 +953,109 @@ pub fn experimental_view(
 
     let search_btn = setting_row(b, flush, page, "Quick Search", if s.exp_search { "On" } else { "Off" }, pal.accent, pal)?;
     let labels_btn = setting_row(b, flush, page, "Labels", if s.exp_labels { "On" } else { "Off" }, pal.accent, pal)?;
+    let mut lcnt = StrBuf::<8>::new();
+    lcnt.push_usize(m.label_count);
+    let manage_labels_btn = setting_row(b, flush, page, "Manage Labels", lcnt.as_str(), pal.accent, pal)?;
     let archive_btn = setting_row(b, flush, page, "Archive", if s.exp_archive { "On" } else { "Off" }, pal.accent, pal)?;
+    let timestamps_btn = setting_row(b, flush, page, "Timestamps", if s.exp_timestamps { "On" } else { "Off" }, pal.accent, pal)?;
+    let duplicate_btn = setting_row(b, flush, page, "Duplicate", if s.exp_duplicate { "On" } else { "Off" }, pal.accent, pal)?;
+    let check_reset_btn = setting_row(b, flush, page, "List Reset", if s.exp_check_reset { "On" } else { "Off" }, pal.accent, pal)?;
+    let word_count_btn = setting_row(b, flush, page, "Word Count", if s.exp_word_count { "On" } else { "Off" }, pal.accent, pal)?;
 
     room(b, flush)?;
     let (back_btn, _) = pill_btn(b, page, 160, 48, "Back", pal.accent, pal.accent_pressed, pal.accent_fg, F24)?;
     b.flags(page, &[], &[Flag::Hidden])?;
-    Ok(ExperimentalView { root: page, search_btn, labels_btn, archive_btn, back_btn })
+    Ok(ExperimentalView {
+        root: page,
+        search_btn,
+        labels_btn,
+        manage_labels_btn,
+        archive_btn,
+        timestamps_btn,
+        duplicate_btn,
+        check_reset_btn,
+        word_count_btn,
+        back_btn,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 2d. LabelsView — Custom Editable Labels Submenu (Add / Remove / Reset)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub struct LabelsView {
+    pub root: Obj,
+    pub new_label_btn: Obj,
+    pub remove_btns: [Obj; MAX_LABELS],
+    pub count: usize,
+    pub reset_btn: Obj,
+    pub back_btn: Obj,
+}
+
+pub fn labels_view(b: &mut Batch, flush: &mut Flush, m: &Model) -> Result<LabelsView, LvError> {
+    let pal = m.settings.palette();
+    room(b, flush)?;
+    let page = scroll_root(b, pal)?;
+    page_title(b, page, "Labels", pal.accent)?;
+
+    let (new_label_btn, _) = pill_btn(
+        b,
+        page,
+        220,
+        48,
+        "+ New Label",
+        pal.accent,
+        pal.accent_pressed,
+        pal.accent_fg,
+        F24,
+    )?;
+
+    let mut remove_btns = [ROOT; MAX_LABELS];
+    let count = m.label_count.min(MAX_LABELS);
+    if count == 0 {
+        room(b, flush)?;
+        let empty = b.create(Class::Label, page)?;
+        b.size(empty, 320, CONTENT)?;
+        b.style(empty, Prop::TextFont, 0, F24 as i32)?;
+        b.style(empty, Prop::TextAlign, 0, 2)?;
+        b.style(empty, Prop::TextColor, 0, pal.muted)?;
+        b.text(empty, "No labels yet")?;
+    } else {
+        for i in 0..count {
+            room(b, flush)?;
+            let row = b.create(Class::Obj, page)?;
+            b.size(row, CARD_W, 62)?;
+            b.style(row, Prop::BgColor, 0, pal.surface)?;
+            b.style(row, Prop::BgOpa, 0, 255)?;
+            b.style(row, Prop::Radius, 0, 20)?;
+            b.style(row, Prop::BorderWidth, 0, 0)?;
+            for p in [Prop::PadTop, Prop::PadBottom, Prop::PadLeft, Prop::PadRight] {
+                b.style(row, p, 0, 0)?;
+            }
+            b.flags(row, &[], &[Flag::Clickable, Flag::Scrollable])?;
+
+            let l = b.create(Class::Label, row)?;
+            b.size(l, CARD_W - 96, 32)?;
+            b.long_mode(l, LongMode::Dot)?;
+            b.style(l, Prop::TextFont, 0, F24 as i32)?;
+            b.style(l, Prop::TextColor, 0, pal.text)?;
+            b.text(l, m.label_name((i + 1) as u8))?;
+            b.align(l, Align::LeftMid, 20, 0)?;
+            b.flags(l, &[], &[Flag::Clickable, Flag::Scrollable])?;
+
+            let (rm, _) = pill_btn(b, row, 42, 42, "x", pal.surface_pressed, pal.danger, pal.muted, F24)?;
+            b.align(rm, Align::RightMid, -12, 0)?;
+            remove_btns[i] = rm;
+        }
+    }
+
+    room(b, flush)?;
+    let brow = row_container(b, page, 340, 52, 12)?;
+    let (reset_btn, _) = pill_btn(b, brow, 156, 46, "Reset", pal.surface, pal.surface_pressed, pal.text, F24)?;
+    let (back_btn, _) = pill_btn(b, brow, 156, 46, "Back", pal.accent, pal.accent_pressed, pal.accent_fg, F24)?;
+    b.flags(page, &[], &[Flag::Hidden])?;
+    Ok(LabelsView { root: page, new_label_btn, remove_btns, count, reset_btn, back_btn })
 }
 
 // ---------------------------------------------------------------------------
@@ -939,6 +1073,8 @@ pub struct NoteView {
     pub convert_btn: Obj,
     pub label_btn: Obj,
     pub archive_btn: Obj,
+    pub duplicate_btn: Obj,
+    pub check_reset_btn: Obj,
     pub save_tmpl_btn: Obj,
     pub back_btn: Obj,
     pub delete_btn: Obj,
@@ -966,6 +1102,8 @@ impl NoteView {
             convert_btn: ROOT,
             label_btn: ROOT,
             archive_btn: ROOT,
+            duplicate_btn: ROOT,
+            check_reset_btn: ROOT,
             save_tmpl_btn: ROOT,
             back_btn: ROOT,
             delete_btn: ROOT,
@@ -1002,6 +1140,7 @@ pub fn note_view(
     b: &mut Batch,
     flush: &mut Flush,
     note: &Note,
+    label_name: &str,
     settings: Settings,
 ) -> Result<NoteView, LvError> {
     let pal = settings.palette();
@@ -1071,6 +1210,31 @@ pub fn note_view(
                     }
                 }
             }
+
+            // Optional metadata footer (timestamp + word/char count)
+            if (settings.exp_timestamps && note.updated_at != 0) || settings.exp_word_count {
+                let mut meta = StrBuf::<48>::new();
+                if settings.exp_timestamps && note.updated_at != 0 {
+                    let ts = format_time(note.updated_at, settings.time_12h);
+                    meta.push_str(ts.as_str());
+                }
+                if settings.exp_word_count {
+                    if !meta.as_str().is_empty() {
+                        meta.push_str("  ");
+                    }
+                    let (w, c) = note.word_and_char_count();
+                    meta.push_usize(w);
+                    meta.push_str("w ");
+                    meta.push_usize(c);
+                    meta.push_byte(b'c');
+                }
+                room(b, flush)?;
+                let ml = b.create(Class::Label, card)?;
+                b.style(ml, Prop::TextFont, 0, F24 as i32)?;
+                b.style(ml, Prop::TextColor, 0, pal.muted)?;
+                b.text(ml, meta.as_str())?;
+                b.flags(ml, &[], &[Flag::Clickable, Flag::Scrollable])?;
+            }
         }
         NoteKind::Checklist => {
             // Colored header card (tap to edit title)
@@ -1108,6 +1272,15 @@ pub fn note_view(
             b.text(pl, prog.as_str())?;
             b.flags(pl, &[], &[Flag::Clickable, Flag::Scrollable])?;
             v.progress_label = pl;
+
+            if settings.exp_timestamps && note.updated_at != 0 {
+                let ts = format_time(note.updated_at, settings.time_12h);
+                let tl = b.create(Class::Label, hdr)?;
+                b.style(tl, Prop::TextFont, 0, F24 as i32)?;
+                b.style(tl, Prop::TextColor, 0, pal.muted)?;
+                b.text(tl, ts.as_str())?;
+                b.flags(tl, &[], &[Flag::Clickable, Flag::Scrollable])?;
+            }
 
             // Interactive checklist items (tap = toggle, long-press = edit item)
             let count = note.item_count();
@@ -1213,7 +1386,7 @@ pub fn note_view(
             )?;
             v.add_item_btn = add_btn;
 
-            let (done, _) = note.checklist_progress();
+            let (done, total) = note.checklist_progress();
             if done > 0 {
                 room(b, flush)?;
                 let (clr_btn, _) = pill_btn(
@@ -1228,6 +1401,22 @@ pub fn note_view(
                     F24,
                 )?;
                 v.clear_done_btn = clr_btn;
+            }
+            if settings.exp_check_reset && total > 0 {
+                room(b, flush)?;
+                let lbl = if done == total { "Uncheck all" } else { "Check all" };
+                let (rbtn, _) = pill_btn(
+                    b,
+                    page,
+                    240,
+                    48,
+                    lbl,
+                    pal.surface,
+                    pal.surface_pressed,
+                    accent,
+                    F24,
+                )?;
+                v.check_reset_btn = rbtn;
             }
         }
     }
@@ -1260,9 +1449,9 @@ pub fn note_view(
         room(b, flush)?;
         let rexp = row_container(b, page, 340, 56, 12)?;
         if settings.exp_labels {
-            let mut llbl = StrBuf::<20>::new();
+            let mut llbl = StrBuf::<24>::new();
             llbl.push_str("Lbl: ");
-            llbl.push_str(note.label.name());
+            llbl.push_str(if label_name.is_empty() { "None" } else { label_name });
             let w = if settings.exp_archive { 158 } else { 240 };
             let (lbtn, _) = pill_btn(b, rexp, w, 50, llbl.as_str(), pal.surface, pal.surface_pressed, accent, F24)?;
             v.label_btn = lbtn;
@@ -1276,7 +1465,16 @@ pub fn note_view(
     }
 
     room(b, flush)?;
-    let (save_tmpl_btn, _) = pill_btn(b, page, 240, 46, "+ Save as Tpl", pal.surface, pal.surface_pressed, accent, F24)?;
+    if settings.exp_duplicate {
+        let rdup = row_container(b, page, 340, 52, 12)?;
+        let (dup_btn, _) = pill_btn(b, rdup, 158, 46, "Copy", pal.surface, pal.surface_pressed, pal.text, F24)?;
+        let (tpl_btn, _) = pill_btn(b, rdup, 158, 46, "+ Save Tpl", pal.surface, pal.surface_pressed, accent, F24)?;
+        v.duplicate_btn = dup_btn;
+        v.save_tmpl_btn = tpl_btn;
+    } else {
+        let (tpl_btn, _) = pill_btn(b, page, 240, 46, "+ Save as Tpl", pal.surface, pal.surface_pressed, accent, F24)?;
+        v.save_tmpl_btn = tpl_btn;
+    }
 
     room(b, flush)?;
     let r3 = row_container(b, page, 340, 56, 12)?;
@@ -1297,7 +1495,6 @@ pub fn note_view(
     v.color_btn = color_btn;
     v.pin_btn = pin_btn;
     v.convert_btn = convert_btn;
-    v.save_tmpl_btn = save_tmpl_btn;
     v.back_btn = back_btn;
     v.delete_btn = delete_btn;
 
@@ -1507,6 +1704,8 @@ pub enum EditMode {
     EditChecklistItem,
     /// Quick search query for HomeView.
     SearchQuery,
+    /// Adding a new custom label.
+    NewLabel,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1675,11 +1874,13 @@ pub fn keyboard_view(
         EditMode::ChecklistTitle
         | EditMode::ChecklistItem
         | EditMode::EditChecklistItem
-        | EditMode::SearchQuery => {
+        | EditMode::SearchQuery
+        | EditMode::NewLabel => {
             let heading = match mode {
                 EditMode::ChecklistTitle => "Checklist Title",
                 EditMode::ChecklistItem => "New Item",
                 EditMode::SearchQuery => "Search Notes",
+                EditMode::NewLabel => "New Label",
                 _ => "Edit Item",
             };
             let h = b.create(Class::Label, page)?;
@@ -1823,6 +2024,7 @@ pub fn update_preview(b: &mut Batch, kv: &KeyboardView, mode: EditMode, text: &s
             EditMode::TextNote(EditField::Body) => "Type note...",
             EditMode::ChecklistItem | EditMode::EditChecklistItem => "Type item...",
             EditMode::SearchQuery => "Type search...",
+            EditMode::NewLabel => "Label name...",
         };
         b.style(kv.preview, Prop::TextColor, 0, kv.pal.muted)?;
         b.text(kv.preview, hint)
@@ -1926,6 +2128,7 @@ mod tests {
 
         let mut m = Model::new();
         m.init_default_templates();
+        m.init_default_labels();
         m.seed_demo();
         while m.count < MAX_NOTES {
             let Some(idx) = m.create_note(NoteKind::Text, NoteColor::Lavender, "Extra note") else {
@@ -1945,6 +2148,11 @@ mod tests {
             m.settings.exp_search = exp_all;
             m.settings.exp_labels = exp_all;
             m.settings.exp_archive = exp_all;
+            m.settings.exp_timestamps = exp_all;
+            m.settings.exp_duplicate = exp_all;
+            m.settings.exp_check_reset = exp_all;
+            m.settings.exp_word_count = exp_all;
+            m.settings.time_12h = exp_all;
             let pal = m.settings.palette();
 
             let pv = run_validated(&mut t, &mut b, |b, f| page_view(b, f, &m));
@@ -1955,38 +2163,46 @@ mod tests {
             let search = if exp_all { "Extra" } else { "" };
             for flt in [Filter::All, Filter::Pinned, Filter::Lists, Filter::Archived] {
                 let hv = run_validated(&mut t, &mut b, |b, f| {
-                    home_view(b, f, &m, flt, NoteLabel::None, search, true)
+                    home_view(b, f, &m, flt, 0, search, true)
                 });
                 run_validated(&mut t, &mut b, |b, _| leave(b, hv.root));
             }
 
-            // 2. TemplateView, SettingsView & ExperimentalView
+            // 2. TemplateView, SettingsView, ExperimentalView & LabelsView
             let tv = run_validated(&mut t, &mut b, |b, f| template_view(b, f, &m));
             run_validated(&mut t, &mut b, |b, _| leave(b, tv.root));
             let sv = run_validated(&mut t, &mut b, |b, f| settings_view(b, f, &m));
             run_validated(&mut t, &mut b, |b, _| leave(b, sv.root));
             let ev = run_validated(&mut t, &mut b, |b, f| experimental_view(b, f, &m));
             run_validated(&mut t, &mut b, |b, _| leave(b, ev.root));
+            let lv = run_validated(&mut t, &mut b, |b, f| labels_view(b, f, &m));
+            run_validated(&mut t, &mut b, |b, _| leave(b, lv.root));
 
-            // 3. Text NoteView with maximum 240-byte body
+            // 3. Text NoteView with maximum 240-byte body + timestamp + word count
             let mut long_note = Note::empty();
             long_note.id = 99;
             long_note.pinned = true;
+            long_note.updated_at = crate::model::pack_time(12, 6, 0, 4);
             long_note.set_title("Long note title");
             long_note.set_text_body(&"word ".repeat(48));
-            let nv = run_validated(&mut t, &mut b, |b, f| note_view(b, f, &long_note, m.settings));
+            let nv = run_validated(&mut t, &mut b, |b, f| {
+                note_view(b, f, &long_note, "Work", m.settings)
+            });
             run_validated(&mut t, &mut b, |b, _| leave(b, nv.root));
 
-            // 4. Checklist NoteView with maximum 12 items + in-place toggle
+            // 4. Checklist NoteView with maximum 12 items + in-place toggle + all experimental buttons
             let mut cl = Note::empty();
             cl.id = 100;
             cl.kind = NoteKind::Checklist;
             cl.color = NoteColor::Mint;
+            cl.updated_at = crate::model::pack_time(12, 6, 0, 4);
             cl.set_title("Full checklist");
             for i in 0..MAX_CHECK_ITEMS {
                 assert!(cl.add_item("short item", i % 2 == 0));
             }
-            let clv = run_validated(&mut t, &mut b, |b, f| note_view(b, f, &cl, m.settings));
+            let clv = run_validated(&mut t, &mut b, |b, f| {
+                note_view(b, f, &cl, "Personal", m.settings)
+            });
             assert_eq!(clv.item_count, MAX_CHECK_ITEMS);
             cl.toggle_item(0);
             run_validated(&mut t, &mut b, |b, _| refresh_check_item(b, &clv, &cl, 0, pal));

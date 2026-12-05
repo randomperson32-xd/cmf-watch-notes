@@ -22,13 +22,13 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod device {
     use crate::model::{
-        Filter, Model, NoteColor, NoteKind, NoteLabel, StrBuf, BLOB_MAX, BODY_MAX, ITEM_MAX,
+        pack_time, Filter, Model, NoteColor, NoteKind, StrBuf, BLOB_MAX, BODY_MAX, ITEM_MAX,
         TITLE_MAX,
     };
     use crate::screen::{
         self, ColorView, ConfirmAction, ConfirmView, EditField, EditMode, ExperimentalView,
-        HomeView, KeyAction, KeyboardView, NoteView, PageView, SettingsView, TemplateView,
-        CLICKED, LONG_PRESSED,
+        HomeView, KeyAction, KeyboardView, LabelsView, NoteView, PageView, SettingsView,
+        TemplateView, CLICKED, LONG_PRESSED,
     };
     use cmf_wp2_app::lv::{Batch, Lv, Obj, ROOT};
     use cmf_wp2_app::{Api, Column, BUTTON, LV, PAUSE, RESUME};
@@ -109,9 +109,10 @@ mod device {
             match mode {
                 EditMode::TextNote(EditField::Title) | EditMode::ChecklistTitle => self.title(),
                 EditMode::TextNote(EditField::Body) => self.body(),
-                EditMode::ChecklistItem | EditMode::EditChecklistItem | EditMode::SearchQuery => {
-                    self.item()
-                }
+                EditMode::ChecklistItem
+                | EditMode::EditChecklistItem
+                | EditMode::SearchQuery
+                | EditMode::NewLabel => self.item(),
             }
         }
 
@@ -131,7 +132,10 @@ mod device {
                         return true;
                     }
                 }
-                EditMode::ChecklistItem | EditMode::EditChecklistItem | EditMode::SearchQuery => {
+                EditMode::ChecklistItem
+                | EditMode::EditChecklistItem
+                | EditMode::SearchQuery
+                | EditMode::NewLabel => {
                     if self.item_len < ITEM_MAX {
                         self.item[self.item_len] = b;
                         self.item_len += 1;
@@ -148,9 +152,10 @@ mod device {
                     (&self.title, &mut self.title_len)
                 }
                 EditMode::TextNote(EditField::Body) => (&self.body, &mut self.body_len),
-                EditMode::ChecklistItem | EditMode::EditChecklistItem | EditMode::SearchQuery => {
-                    (&self.item, &mut self.item_len)
-                }
+                EditMode::ChecklistItem
+                | EditMode::EditChecklistItem
+                | EditMode::SearchQuery
+                | EditMode::NewLabel => (&self.item, &mut self.item_len),
             };
             if *len == 0 {
                 return false;
@@ -174,6 +179,7 @@ mod device {
         AddChecklistItem(u16),
         EditChecklistItem(u16, usize),
         Search,
+        NewLabel,
     }
 
     #[derive(Clone, Copy)]
@@ -183,6 +189,7 @@ mod device {
         Templates(TemplateView),
         Settings(SettingsView),
         Experimental(ExperimentalView),
+        Labels(LabelsView),
         Note(NoteView),
         Color(ColorView),
         Confirm(ConfirmView),
@@ -206,7 +213,7 @@ mod device {
         /// When `true` on a watch-face page, leaving NoteView returns to compact `PageView` instead of `HomeView`.
         return_to_page: bool,
         filter: Filter,
-        label_filter: NoteLabel,
+        label_filter: u8,
         search_query: StrBuf<40>,
         exp_taps: u8,
         screen_awake: bool,
@@ -223,6 +230,7 @@ mod device {
                 View::Templates(v) => v.root,
                 View::Settings(v) => v.root,
                 View::Experimental(v) => v.root,
+                View::Labels(v) => v.root,
                 View::Note(v) => v.root,
                 View::Color(v) => v.root,
                 View::Confirm(v) => v.root,
@@ -389,6 +397,26 @@ mod device {
             }
         }
 
+        fn now_packed(&self) -> u32 {
+            self.api
+                .time()
+                .map_or(0, |t| pack_time(t.month, t.day, t.hour, t.minute))
+        }
+
+        fn show_labels(&mut self) {
+            self.set_screen_awake(false);
+            let lv = self.lv;
+            let mut flush = |b: &mut Batch| b.submit(&lv);
+            let old = self.root();
+            let res = screen::leave(&mut self.b, old)
+                .and_then(|_| screen::labels_view(&mut self.b, &mut flush, self.model))
+                .and_then(|v| self.b.submit(&lv).map(|_| v));
+            match res {
+                Ok(v) => self.view = View::Labels(v),
+                Err(_) => self.show_experimental(),
+            }
+        }
+
         fn show_note(&mut self, id: u16) {
             self.set_screen_awake(self.model.settings.keep_screen_on);
             let Some(idx) = self.model.find(id) else {
@@ -400,12 +428,16 @@ mod device {
                 return;
             };
             let note = self.model.notes[idx];
+            let mut lname = StrBuf::<20>::new();
+            lname.push_str(self.model.label_name(note.label));
             let settings = self.model.settings;
             let lv = self.lv;
             let mut flush = |b: &mut Batch| b.submit(&lv);
             let old = self.root();
             let res = screen::leave(&mut self.b, old)
-                .and_then(|_| screen::note_view(&mut self.b, &mut flush, &note, settings))
+                .and_then(|_| {
+                    screen::note_view(&mut self.b, &mut flush, &note, lname.as_str(), settings)
+                })
                 .and_then(|v| self.b.submit(&lv).map(|_| v));
             match res {
                 Ok(v) => self.view = View::Note(v),
@@ -579,6 +611,7 @@ mod device {
                     self.show_home()
                 }
                 EditTarget::NewTemplate => self.show_templates(),
+                EditTarget::NewLabel => self.show_labels(),
                 EditTarget::EditTextNote(id)
                 | EditTarget::EditChecklistTitle(id)
                 | EditTarget::AddChecklistItem(id)
@@ -587,6 +620,7 @@ mod device {
         }
 
         fn commit_keyboard(&mut self, target: EditTarget) {
+            let ts = self.now_packed();
             match target {
                 EditTarget::Search => {
                     let mut q = StrBuf::<40>::new();
@@ -594,6 +628,14 @@ mod device {
                     self.search_query = q;
                     self.buzz();
                     self.show_home();
+                }
+                EditTarget::NewLabel => {
+                    let name = self.draft.item().trim();
+                    if !name.is_empty() && self.model.add_label(name) {
+                        self.buzz();
+                        self.save();
+                    }
+                    self.show_labels();
                 }
                 EditTarget::NewTemplate => {
                     let title = self.draft.title().trim();
@@ -623,6 +665,7 @@ mod device {
                             self.show_home();
                             return;
                         }
+                        self.model.set_note_timestamp(id, ts);
                         self.buzz();
                         self.save();
                         self.show_note(id);
@@ -634,6 +677,7 @@ mod device {
                     let title = self.draft.title().trim();
                     let body = self.draft.body();
                     if self.model.update_text_note(id, title, body) {
+                        self.model.set_note_timestamp(id, ts);
                         self.buzz();
                         self.save();
                     }
@@ -645,6 +689,7 @@ mod device {
                     let title = if raw.is_empty() { "Checklist" } else { raw };
                     if let Some(idx) = self.model.create_note(NoteKind::Checklist, color, title) {
                         let id = self.model.notes[idx].id;
+                        self.model.set_note_timestamp(id, ts);
                         self.buzz();
                         self.save();
                         self.show_note(id);
@@ -655,6 +700,7 @@ mod device {
                 EditTarget::EditChecklistTitle(id) => {
                     let title = self.draft.title().trim();
                     if self.model.update_title(id, title) {
+                        self.model.set_note_timestamp(id, ts);
                         self.buzz();
                         self.save();
                     }
@@ -663,6 +709,7 @@ mod device {
                 EditTarget::AddChecklistItem(id) => {
                     let item = self.draft.item().trim();
                     if !item.is_empty() && self.model.add_check_item(id, item) {
+                        self.model.set_note_timestamp(id, ts);
                         self.buzz();
                         self.save();
                     }
@@ -671,6 +718,7 @@ mod device {
                 EditTarget::EditChecklistItem(id, item_idx) => {
                     let item = self.draft.item().trim();
                     if !item.is_empty() && self.model.update_check_item(id, item_idx, item) {
+                        self.model.set_note_timestamp(id, ts);
                         self.buzz();
                         self.save();
                     }
@@ -733,7 +781,7 @@ mod device {
                         self.buzz();
                         self.show_home();
                     } else if v.label_filter_btn != ROOT && h == v.label_filter_btn.0 {
-                        self.label_filter = self.label_filter.next();
+                        self.label_filter = self.model.next_label_filter(self.label_filter);
                         self.buzz();
                         self.show_home();
                     } else if v.filter_archived != ROOT && h == v.filter_archived.0
@@ -815,6 +863,21 @@ mod device {
                         self.buzz();
                         self.save();
                         self.show_settings();
+                    } else if h == v.time_fmt_btn.0 {
+                        self.model.settings.time_12h = !self.model.settings.time_12h;
+                        self.buzz();
+                        self.save();
+                        self.show_settings();
+                    } else if h == v.confirm_del_btn.0 {
+                        self.model.settings.confirm_delete = !self.model.settings.confirm_delete;
+                        self.buzz();
+                        self.save();
+                        self.show_settings();
+                    } else if h == v.previews_btn.0 {
+                        self.model.settings.show_previews = !self.model.settings.show_previews;
+                        self.buzz();
+                        self.save();
+                        self.show_settings();
                     } else if h == v.templates_btn.0 {
                         self.show_templates();
                     } else if h == v.reset_tmpl_btn.0 {
@@ -849,11 +912,13 @@ mod device {
                     } else if h == v.labels_btn.0 {
                         self.model.settings.exp_labels = !self.model.settings.exp_labels;
                         if !self.model.settings.exp_labels {
-                            self.label_filter = NoteLabel::None;
+                            self.label_filter = 0;
                         }
                         self.buzz();
                         self.save();
                         self.show_experimental();
+                    } else if h == v.manage_labels_btn.0 {
+                        self.show_labels();
                     } else if h == v.archive_btn.0 {
                         self.model.settings.exp_archive = !self.model.settings.exp_archive;
                         if !self.model.settings.exp_archive && self.filter == Filter::Archived {
@@ -862,6 +927,50 @@ mod device {
                         self.buzz();
                         self.save();
                         self.show_experimental();
+                    } else if h == v.timestamps_btn.0 {
+                        self.model.settings.exp_timestamps = !self.model.settings.exp_timestamps;
+                        self.buzz();
+                        self.save();
+                        self.show_experimental();
+                    } else if h == v.duplicate_btn.0 {
+                        self.model.settings.exp_duplicate = !self.model.settings.exp_duplicate;
+                        self.buzz();
+                        self.save();
+                        self.show_experimental();
+                    } else if h == v.check_reset_btn.0 {
+                        self.model.settings.exp_check_reset = !self.model.settings.exp_check_reset;
+                        self.buzz();
+                        self.save();
+                        self.show_experimental();
+                    } else if h == v.word_count_btn.0 {
+                        self.model.settings.exp_word_count = !self.model.settings.exp_word_count;
+                        self.buzz();
+                        self.save();
+                        self.show_experimental();
+                    }
+                }
+                View::Labels(v) => {
+                    if h == v.back_btn.0 {
+                        self.show_experimental();
+                    } else if h == v.new_label_btn.0 {
+                        self.draft.clear();
+                        let accent = self.model.settings.palette().accent;
+                        self.show_keyboard(EditTarget::NewLabel, EditMode::NewLabel, accent);
+                    } else if h == v.reset_btn.0 {
+                        self.model.init_default_labels();
+                        self.label_filter = 0;
+                        self.buzz();
+                        self.save();
+                        self.show_labels();
+                    } else if let Some(i) = v.remove_btns[..v.count].iter().position(|o| o.0 == h) {
+                        if self.model.remove_label(i) {
+                            if (self.label_filter as usize) > self.model.label_count {
+                                self.label_filter = 0;
+                            }
+                            self.buzz();
+                            self.save();
+                            self.show_labels();
+                        }
                     }
                 }
                 View::Note(v) => {
@@ -893,6 +1002,26 @@ mod device {
                             self.save();
                             self.leave_note_view();
                         }
+                    } else if v.duplicate_btn != ROOT && h == v.duplicate_btn.0 {
+                        let ts = self.now_packed();
+                        if let Some(idx) = self.model.duplicate_note(v.note_id, ts) {
+                            let new_id = self.model.notes[idx].id;
+                            self.buzz();
+                            self.save();
+                            self.show_note(new_id);
+                        }
+                    } else if v.check_reset_btn != ROOT && h == v.check_reset_btn.0 {
+                        if let Some(idx) = self.model.find(v.note_id) {
+                            let (done, total) = self.model.notes[idx].checklist_progress();
+                            let target_done = done < total;
+                            if self.model.notes[idx].set_all_items_done(target_done) {
+                                let ts = self.now_packed();
+                                self.model.set_note_timestamp(v.note_id, ts);
+                                self.buzz();
+                                self.save();
+                                self.show_note(v.note_id);
+                            }
+                        }
                     } else if v.save_tmpl_btn != ROOT && h == v.save_tmpl_btn.0 {
                         if self.model.save_note_as_template(v.note_id) {
                             self.buzz();
@@ -901,7 +1030,15 @@ mod device {
                     } else if h == v.back_btn.0 {
                         self.leave_note_view();
                     } else if h == v.delete_btn.0 {
-                        self.show_confirm_delete(v.note_id);
+                        if self.model.settings.confirm_delete {
+                            self.show_confirm_delete(v.note_id);
+                        } else {
+                            if self.model.delete_note(v.note_id) {
+                                self.buzz();
+                                self.save();
+                            }
+                            self.leave_note_view();
+                        }
                     } else if v.add_item_btn != ROOT && h == v.add_item_btn.0 {
                         self.start_add_item(v.note_id);
                     } else if v.clear_done_btn != ROOT && h == v.clear_done_btn.0 {
@@ -1113,6 +1250,10 @@ mod device {
                     self.show_settings();
                     false
                 }
+                View::Labels(_) => {
+                    self.show_experimental();
+                    false
+                }
                 View::Note(_) => {
                     self.leave_note_view();
                     false
@@ -1151,6 +1292,7 @@ mod device {
         let on_page = api.on_page();
         let model = unsafe { &mut *core::ptr::addr_of_mut!(MODEL) };
         model.init_default_templates();
+        model.init_default_labels();
         let draft = unsafe { &mut *core::ptr::addr_of_mut!(DRAFT) };
         let mut app = App {
             api,
@@ -1162,7 +1304,7 @@ mod device {
             on_page,
             return_to_page: on_page,
             filter: Filter::All,
-            label_filter: NoteLabel::None,
+            label_filter: 0,
             search_query: StrBuf::new(),
             exp_taps: 0,
             screen_awake: false,
