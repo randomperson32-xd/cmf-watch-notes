@@ -22,11 +22,13 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod device {
     use crate::model::{
-        Filter, Model, NoteColor, NoteKind, StrBuf, BLOB_MAX, BODY_MAX, ITEM_MAX, TITLE_MAX,
+        Filter, Model, NoteColor, NoteKind, NoteLabel, StrBuf, BLOB_MAX, BODY_MAX, ITEM_MAX,
+        TITLE_MAX,
     };
     use crate::screen::{
-        self, ColorView, ConfirmAction, ConfirmView, EditField, EditMode, HomeView, KeyAction,
-        KeyboardView, NoteView, PageView, SettingsView, TemplateView, CLICKED, LONG_PRESSED,
+        self, ColorView, ConfirmAction, ConfirmView, EditField, EditMode, ExperimentalView,
+        HomeView, KeyAction, KeyboardView, NoteView, PageView, SettingsView, TemplateView,
+        CLICKED, LONG_PRESSED,
     };
     use cmf_wp2_app::lv::{Batch, Lv, Obj, ROOT};
     use cmf_wp2_app::{Api, Column, BUTTON, LV, PAUSE, RESUME};
@@ -107,7 +109,9 @@ mod device {
             match mode {
                 EditMode::TextNote(EditField::Title) | EditMode::ChecklistTitle => self.title(),
                 EditMode::TextNote(EditField::Body) => self.body(),
-                EditMode::ChecklistItem | EditMode::EditChecklistItem => self.item(),
+                EditMode::ChecklistItem | EditMode::EditChecklistItem | EditMode::SearchQuery => {
+                    self.item()
+                }
             }
         }
 
@@ -127,7 +131,7 @@ mod device {
                         return true;
                     }
                 }
-                EditMode::ChecklistItem | EditMode::EditChecklistItem => {
+                EditMode::ChecklistItem | EditMode::EditChecklistItem | EditMode::SearchQuery => {
                     if self.item_len < ITEM_MAX {
                         self.item[self.item_len] = b;
                         self.item_len += 1;
@@ -144,7 +148,7 @@ mod device {
                     (&self.title, &mut self.title_len)
                 }
                 EditMode::TextNote(EditField::Body) => (&self.body, &mut self.body_len),
-                EditMode::ChecklistItem | EditMode::EditChecklistItem => {
+                EditMode::ChecklistItem | EditMode::EditChecklistItem | EditMode::SearchQuery => {
                     (&self.item, &mut self.item_len)
                 }
             };
@@ -169,6 +173,7 @@ mod device {
         EditChecklistTitle(u16),
         AddChecklistItem(u16),
         EditChecklistItem(u16, usize),
+        Search,
     }
 
     #[derive(Clone, Copy)]
@@ -177,6 +182,7 @@ mod device {
         Home(HomeView),
         Templates(TemplateView),
         Settings(SettingsView),
+        Experimental(ExperimentalView),
         Note(NoteView),
         Color(ColorView),
         Confirm(ConfirmView),
@@ -200,6 +206,9 @@ mod device {
         /// When `true` on a watch-face page, leaving NoteView returns to compact `PageView` instead of `HomeView`.
         return_to_page: bool,
         filter: Filter,
+        label_filter: NoteLabel,
+        search_query: StrBuf<40>,
+        exp_taps: u8,
         screen_awake: bool,
         last_widget: Option<(usize, usize, usize, usize)>,
         buzz_off: Option<u32>,
@@ -213,6 +222,7 @@ mod device {
                 View::Home(v) => v.root,
                 View::Templates(v) => v.root,
                 View::Settings(v) => v.root,
+                View::Experimental(v) => v.root,
                 View::Note(v) => v.root,
                 View::Color(v) => v.root,
                 View::Confirm(v) => v.root,
@@ -310,13 +320,26 @@ mod device {
         fn show_home(&mut self) {
             self.set_screen_awake(false);
             self.return_to_page = false;
+            self.exp_taps = 0;
             let lv = self.lv;
             let filter = self.filter;
+            let label_filter = self.label_filter;
+            let search = self.search_query;
             let on_page = self.on_page;
             let mut flush = |b: &mut Batch| b.submit(&lv);
             let old = self.root();
             let res = screen::leave(&mut self.b, old)
-                .and_then(|_| screen::home_view(&mut self.b, &mut flush, self.model, filter, on_page))
+                .and_then(|_| {
+                    screen::home_view(
+                        &mut self.b,
+                        &mut flush,
+                        self.model,
+                        filter,
+                        label_filter,
+                        search.as_str(),
+                        on_page,
+                    )
+                })
                 .and_then(|v| self.b.submit(&lv).map(|_| v));
             if let Ok(v) = res {
                 self.view = View::Home(v);
@@ -348,6 +371,21 @@ mod device {
             match res {
                 Ok(v) => self.view = View::Settings(v),
                 Err(_) => self.show_home(),
+            }
+        }
+
+        fn show_experimental(&mut self) {
+            self.set_screen_awake(false);
+            self.exp_taps = 0;
+            let lv = self.lv;
+            let mut flush = |b: &mut Batch| b.submit(&lv);
+            let old = self.root();
+            let res = screen::leave(&mut self.b, old)
+                .and_then(|_| screen::experimental_view(&mut self.b, &mut flush, self.model))
+                .and_then(|v| self.b.submit(&lv).map(|_| v));
+            match res {
+                Ok(v) => self.view = View::Experimental(v),
+                Err(_) => self.show_settings(),
             }
         }
 
@@ -537,7 +575,9 @@ mod device {
 
         fn cancel_keyboard(&mut self, target: EditTarget) {
             match target {
-                EditTarget::NewTextNote | EditTarget::NewChecklist => self.show_home(),
+                EditTarget::NewTextNote | EditTarget::NewChecklist | EditTarget::Search => {
+                    self.show_home()
+                }
                 EditTarget::NewTemplate => self.show_templates(),
                 EditTarget::EditTextNote(id)
                 | EditTarget::EditChecklistTitle(id)
@@ -548,6 +588,13 @@ mod device {
 
         fn commit_keyboard(&mut self, target: EditTarget) {
             match target {
+                EditTarget::Search => {
+                    let mut q = StrBuf::<40>::new();
+                    q.push_str(self.draft.item().trim());
+                    self.search_query = q;
+                    self.buzz();
+                    self.show_home();
+                }
                 EditTarget::NewTemplate => {
                     let title = self.draft.title().trim();
                     let body = self.draft.body().trim();
@@ -676,6 +723,24 @@ mod device {
                         self.show_home();
                     } else if h == v.settings_btn.0 {
                         self.show_settings();
+                    } else if v.search_btn != ROOT && h == v.search_btn.0 {
+                        self.draft.clear();
+                        self.draft.set_item(self.search_query.as_str());
+                        let accent = self.model.settings.palette().accent;
+                        self.show_keyboard(EditTarget::Search, EditMode::SearchQuery, accent);
+                    } else if v.clear_search_btn != ROOT && h == v.clear_search_btn.0 {
+                        self.search_query = StrBuf::new();
+                        self.buzz();
+                        self.show_home();
+                    } else if v.label_filter_btn != ROOT && h == v.label_filter_btn.0 {
+                        self.label_filter = self.label_filter.next();
+                        self.buzz();
+                        self.show_home();
+                    } else if v.filter_archived != ROOT && h == v.filter_archived.0
+                        && self.filter != Filter::Archived
+                    {
+                        self.filter = Filter::Archived;
+                        self.show_home();
                     } else if v.back_page_btn != ROOT && h == v.back_page_btn.0 {
                         self.show_page();
                     } else if let Some(k) = v.cards[..v.count].iter().position(|o| o.0 == h) {
@@ -753,12 +818,50 @@ mod device {
                     } else if h == v.templates_btn.0 {
                         self.show_templates();
                     } else if h == v.reset_tmpl_btn.0 {
+                        self.exp_taps = 0;
                         self.show_confirm(
                             ConfirmAction::ResetTemplates,
                             "Restore default templates?",
                         );
                     } else if h == v.clear_notes_btn.0 {
+                        self.exp_taps = 0;
                         self.show_confirm(ConfirmAction::ClearAllNotes, "Delete all saved notes?");
+                    } else if h == v.version_card.0 {
+                        self.exp_taps = self.exp_taps.saturating_add(1);
+                        self.buzz();
+                        if self.exp_taps >= 5 {
+                            self.exp_taps = 0;
+                            self.show_experimental();
+                        }
+                    }
+                }
+                View::Experimental(v) => {
+                    if h == v.back_btn.0 {
+                        self.show_settings();
+                    } else if h == v.search_btn.0 {
+                        self.model.settings.exp_search = !self.model.settings.exp_search;
+                        if !self.model.settings.exp_search {
+                            self.search_query = StrBuf::new();
+                        }
+                        self.buzz();
+                        self.save();
+                        self.show_experimental();
+                    } else if h == v.labels_btn.0 {
+                        self.model.settings.exp_labels = !self.model.settings.exp_labels;
+                        if !self.model.settings.exp_labels {
+                            self.label_filter = NoteLabel::None;
+                        }
+                        self.buzz();
+                        self.save();
+                        self.show_experimental();
+                    } else if h == v.archive_btn.0 {
+                        self.model.settings.exp_archive = !self.model.settings.exp_archive;
+                        if !self.model.settings.exp_archive && self.filter == Filter::Archived {
+                            self.filter = Filter::All;
+                        }
+                        self.buzz();
+                        self.save();
+                        self.show_experimental();
                     }
                 }
                 View::Note(v) => {
@@ -777,6 +880,18 @@ mod device {
                             self.buzz();
                             self.save();
                             self.show_note(v.note_id);
+                        }
+                    } else if v.label_btn != ROOT && h == v.label_btn.0 {
+                        if self.model.cycle_label(v.note_id).is_some() {
+                            self.buzz();
+                            self.save();
+                            self.show_note(v.note_id);
+                        }
+                    } else if v.archive_btn != ROOT && h == v.archive_btn.0 {
+                        if self.model.toggle_archive(v.note_id).is_some() {
+                            self.buzz();
+                            self.save();
+                            self.leave_note_view();
                         }
                     } else if v.save_tmpl_btn != ROOT && h == v.save_tmpl_btn.0 {
                         if self.model.save_note_as_template(v.note_id) {
@@ -994,6 +1109,10 @@ mod device {
                     self.show_home();
                     false
                 }
+                View::Experimental(_) => {
+                    self.show_settings();
+                    false
+                }
                 View::Note(_) => {
                     self.leave_note_view();
                     false
@@ -1043,6 +1162,9 @@ mod device {
             on_page,
             return_to_page: on_page,
             filter: Filter::All,
+            label_filter: NoteLabel::None,
+            search_query: StrBuf::new(),
+            exp_taps: 0,
             screen_awake: false,
             last_widget: None,
             buzz_off: None,

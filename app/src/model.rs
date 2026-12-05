@@ -25,6 +25,9 @@ const NOTE_OVERHEAD: usize = 5; // id(u16) + flags(u8) + title_len(u8) + body_le
 
 const FLAG_PINNED: u8 = 1 << 7;
 const FLAG_CHECKLIST: u8 = 1 << 6;
+const FLAG_ARCHIVED: u8 = 1 << 5;
+const LABEL_SHIFT: u8 = 3;
+const LABEL_MASK: u8 = 0x03 << LABEL_SHIFT;
 const COLOR_MASK: u8 = 0x07;
 
 const ITEM_DONE_BIT: u8 = 0x80;
@@ -171,10 +174,67 @@ pub enum NoteKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NoteLabel {
+    None = 0,
+    Work = 1,
+    Personal = 2,
+    Ideas = 3,
+}
+
+impl NoteLabel {
+    pub const fn from_u8(v: u8) -> Self {
+        match v & 0x03 {
+            1 => NoteLabel::Work,
+            2 => NoteLabel::Personal,
+            3 => NoteLabel::Ideas,
+            _ => NoteLabel::None,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            NoteLabel::None => NoteLabel::Work,
+            NoteLabel::Work => NoteLabel::Personal,
+            NoteLabel::Personal => NoteLabel::Ideas,
+            NoteLabel::Ideas => NoteLabel::None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            NoteLabel::None => "None",
+            NoteLabel::Work => "Work",
+            NoteLabel::Personal => "Personal",
+            NoteLabel::Ideas => "Ideas",
+        }
+    }
+
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            NoteLabel::None => "",
+            NoteLabel::Work => "[WORK] ",
+            NoteLabel::Personal => "[PERS] ",
+            NoteLabel::Ideas => "[IDEA] ",
+        }
+    }
+
+    pub const fn filter_pill(self) -> &'static str {
+        match self {
+            NoteLabel::None => "Lbl:All",
+            NoteLabel::Work => "Work",
+            NoteLabel::Personal => "Pers",
+            NoteLabel::Ideas => "Ideas",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
     All,
     Pinned,
     Lists,
+    Archived,
 }
 
 /// Fixed-capacity UTF-8 scratch string (no heap).
@@ -248,6 +308,8 @@ pub struct Note {
     pub id: u16,
     pub color: NoteColor,
     pub pinned: bool,
+    pub archived: bool,
+    pub label: NoteLabel,
     pub kind: NoteKind,
     title: [u8; TITLE_MAX],
     title_len: u8,
@@ -263,6 +325,8 @@ impl Note {
             id: 0,
             color: NoteColor::Amber,
             pinned: false,
+            archived: false,
+            label: NoteLabel::None,
             kind: NoteKind::Text,
             title: [0; TITLE_MAX],
             title_len: 0,
@@ -617,6 +681,32 @@ impl Note {
         let t = self.title().trim();
         if t.is_empty() { "Untitled" } else { t }
     }
+
+    /// Case-insensitive ASCII substring match across title, text body, or checklist items.
+    pub fn matches_query(&self, query: &str) -> bool {
+        let q = query.trim();
+        if q.is_empty() {
+            return true;
+        }
+        let qb = q.as_bytes();
+        if contains_ascii_ci(self.title().as_bytes(), qb) {
+            return true;
+        }
+        match self.kind {
+            NoteKind::Text => contains_ascii_ci(self.text_body().as_bytes(), qb),
+            NoteKind::Checklist => {
+                let count = self.item_count();
+                for i in 0..count {
+                    if let Some(it) = self.item(i) {
+                        if contains_ascii_ci(it.text.as_bytes(), qb) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -697,6 +787,9 @@ pub struct Settings {
     pub auto_caps: bool,
     pub haptics: bool,
     pub keep_screen_on: bool,
+    pub exp_search: bool,
+    pub exp_labels: bool,
+    pub exp_archive: bool,
 }
 
 impl Settings {
@@ -710,6 +803,9 @@ impl Settings {
             auto_caps: false,
             haptics: true,
             keep_screen_on: true,
+            exp_search: false,
+            exp_labels: false,
+            exp_archive: false,
         }
     }
 
@@ -756,6 +852,9 @@ impl Settings {
         if self.auto_caps { f |= 1 << 2; }
         if self.haptics { f |= 1 << 3; }
         if self.keep_screen_on { f |= 1 << 4; }
+        if self.exp_search { f |= 1 << 5; }
+        if self.exp_labels { f |= 1 << 6; }
+        if self.exp_archive { f |= 1 << 7; }
         f
     }
 
@@ -766,6 +865,9 @@ impl Settings {
             auto_caps: (flags & (1 << 2)) != 0,
             haptics: (flags & (1 << 3)) != 0,
             keep_screen_on: (flags & (1 << 4)) != 0,
+            exp_search: (flags & (1 << 5)) != 0,
+            exp_labels: (flags & (1 << 6)) != 0,
+            exp_archive: (flags & (1 << 7)) != 0,
             default_color: NoteColor::from_u8(default_color),
             accent_color: NoteColor::from_u8(accent_color),
             sort_order: SortOrder::from_u8(sort),
@@ -960,14 +1062,29 @@ impl Model {
         (0..self.count).find(|&i| self.notes[i].id == id)
     }
 
-    /// Returns indices of notes in Home screen order filtered by `filter`: pinned first, then unpinned.
-    pub fn filtered_indices(&self, filter: Filter) -> ([usize; MAX_NOTES], usize) {
+    /// Returns indices of notes in Home screen order filtered by `filter`, optional `label_filter`, and optional `search`.
+    pub fn query_indices(
+        &self,
+        filter: Filter,
+        label_filter: NoteLabel,
+        search: &str,
+    ) -> ([usize; MAX_NOTES], usize) {
         let mut out = [0usize; MAX_NOTES];
         let mut n = 0;
-        let matches = |note: &Note| match filter {
-            Filter::All => true,
-            Filter::Pinned => note.pinned,
-            Filter::Lists => note.kind == NoteKind::Checklist,
+        let matches = |note: &Note| {
+            let pass_filter = match filter {
+                Filter::All => !note.archived,
+                Filter::Pinned => !note.archived && note.pinned,
+                Filter::Lists => !note.archived && note.kind == NoteKind::Checklist,
+                Filter::Archived => note.archived,
+            };
+            if !pass_filter {
+                return false;
+            }
+            if label_filter != NoteLabel::None && note.label != label_filter {
+                return false;
+            }
+            note.matches_query(search)
         };
         match self.settings.sort_order {
             SortOrder::PinnedFirst => {
@@ -1016,6 +1133,11 @@ impl Model {
             }
         }
         (out, n)
+    }
+
+    /// Returns indices of notes in Home screen order filtered by `filter`.
+    pub fn filtered_indices(&self, filter: Filter) -> ([usize; MAX_NOTES], usize) {
+        self.query_indices(filter, NoteLabel::None, "")
     }
 
     /// Returns indices of notes in Home screen order: pinned first, then unpinned (preserving relative order).
@@ -1155,6 +1277,20 @@ impl Model {
         Some(self.notes[idx].pinned)
     }
 
+    /// Toggles archived state of note `id`. Returns new archived state.
+    pub fn toggle_archive(&mut self, id: u16) -> Option<bool> {
+        let idx = self.find(id)?;
+        self.notes[idx].archived = !self.notes[idx].archived;
+        Some(self.notes[idx].archived)
+    }
+
+    /// Cycles the label of note `id`. Returns the new label.
+    pub fn cycle_label(&mut self, id: u16) -> Option<NoteLabel> {
+        let idx = self.find(id)?;
+        self.notes[idx].label = self.notes[idx].label.next();
+        Some(self.notes[idx].label)
+    }
+
     /// Sets color of note `id`.
     pub fn set_color(&mut self, id: u16, color: NoteColor) -> bool {
         let Some(idx) = self.find(id) else { return false };
@@ -1199,6 +1335,10 @@ impl Model {
             }
             out[w..w + 2].copy_from_slice(&n.id.to_le_bytes());
             let mut flags = (n.color as u8) & COLOR_MASK;
+            flags |= ((n.label as u8) << LABEL_SHIFT) & LABEL_MASK;
+            if n.archived {
+                flags |= FLAG_ARCHIVED;
+            }
             if n.pinned {
                 flags |= FLAG_PINNED;
             }
@@ -1289,6 +1429,8 @@ impl Model {
             let mut note = Note::empty();
             note.id = id;
             note.color = NoteColor::from_u8(flags & COLOR_MASK);
+            note.label = NoteLabel::from_u8((flags & LABEL_MASK) >> LABEL_SHIFT);
+            note.archived = (flags & FLAG_ARCHIVED) != 0;
             note.pinned = (flags & FLAG_PINNED) != 0;
             note.kind = if (flags & FLAG_CHECKLIST) != 0 {
                 NoteKind::Checklist
@@ -1392,6 +1534,28 @@ fn cmp_ascii_ci(a: &[u8], b: &[u8]) -> core::cmp::Ordering {
         }
     }
     a.len().cmp(&b.len())
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    for i in 0..=(haystack.len() - needle.len()) {
+        let mut ok = true;
+        for j in 0..needle.len() {
+            if haystack[i + j].to_ascii_lowercase() != needle[j].to_ascii_lowercase() {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1570,6 +1734,17 @@ mod tests {
         assert_eq!(pal_light.accent, NoteColor::Sky.light_accent());
         assert_ne!(pal_light.bg, 0x0000);
 
+        // Experimental features: search, labels, archive + persistence round-trip
+        m.settings.exp_search = true;
+        m.settings.exp_labels = true;
+        m.settings.exp_archive = true;
+        assert_eq!(m.cycle_label(list_id), Some(NoteLabel::Work));
+        assert_eq!(m.query_indices(Filter::All, NoteLabel::Work, "").1, 1);
+        assert_eq!(m.query_indices(Filter::All, NoteLabel::None, "OAT MILK").1, 1);
+        assert_eq!(m.toggle_archive(list_id), Some(true));
+        assert_eq!(m.query_indices(Filter::Archived, NoteLabel::None, "").1, 1);
+        assert_eq!(m.query_indices(Filter::Lists, NoteLabel::None, "").1, 2); // archived list excluded from Lists
+
         let mut blob = [0u8; BLOB_MAX];
         let n = m.save(&mut blob);
         assert_eq!(n, m.encoded_len());
@@ -1578,5 +1753,8 @@ mod tests {
         assert_eq!(m2.settings, m.settings);
         assert_eq!(m2.template_count, m.template_count);
         assert_eq!(m2.templates[0].title(), "Standup");
+        let loaded_list = &m2.notes[m2.find(list_id).unwrap()];
+        assert_eq!(loaded_list.label, NoteLabel::Work);
+        assert!(loaded_list.archived);
     }
 }

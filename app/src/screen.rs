@@ -10,8 +10,8 @@
 //!   only (never auto-capitalizes) and in-place preview updates.
 
 use crate::model::{
-    floor_char_boundary, Filter, Model, Note, NoteColor, NoteKind, Settings, StrBuf, UiPalette,
-    APP_VERSION, BLOB_MAX, MAX_CHECK_ITEMS, MAX_NOTES, MAX_TEMPLATES,
+    floor_char_boundary, Filter, Model, Note, NoteColor, NoteKind, NoteLabel, Settings, StrBuf,
+    UiPalette, APP_VERSION, BLOB_MAX, MAX_CHECK_ITEMS, MAX_NOTES, MAX_TEMPLATES,
 };
 use cmf_wp2_app::lv::*;
 use cmf_wp2_app::stock::{self, BLACK, CIRCLE, PRESSED, SCREEN, WHITE};
@@ -30,8 +30,8 @@ const CARD_W: i32 = 388;
 const CARD_R: i32 = 28;
 const HOME_CARD_H: i32 = 104;
 const CHECK_ROW_H: i32 = 76;
-/// LVGL handle table holds at most 128 live objects; 20 cards * 5 objs (worst-case all pinned) + 21 chrome = 121 < 128.
-pub const MAX_VISIBLE_CARDS: usize = 20;
+/// LVGL handle table holds at most 128 live objects; 18 cards * 5 objs (worst-case all pinned) + 30 chrome = 120 < 128.
+pub const MAX_VISIBLE_CARDS: usize = 18;
 
 // Muscle-memory QWERTY keyboard — 32 keys, every corner strictly inside the 466 px round screen.
 // Row 2 has Shift on left and Backspace right next to 'm'; Row 3 has [123] [.] [SPACE] [Save].
@@ -189,6 +189,7 @@ fn render_note_card(
     parent: Obj,
     note: &Note,
     pal: UiPalette,
+    show_labels: bool,
 ) -> Result<Obj, LvError> {
     room(b, flush)?;
     let card = b.create(Class::Obj, parent)?;
@@ -236,8 +237,13 @@ fn render_note_card(
         b.flags(pin, &[], &[Flag::Clickable, Flag::Scrollable])?;
     }
 
-    // Preview line (body snippet or checklist progress)
-    let prev = note.preview();
+    // Preview line (optional [LABEL] prefix + body snippet or checklist progress)
+    let raw_prev = note.preview();
+    let mut prev = StrBuf::<72>::new();
+    if show_labels && note.label != NoteLabel::None {
+        prev.push_str(note.label.short_tag());
+    }
+    prev.push_str(raw_prev.as_str());
     let p = b.create(Class::Label, card)?;
     b.size(p, CARD_W - 60, 30)?;
     b.long_mode(p, LongMode::Dot)?;
@@ -310,7 +316,7 @@ pub fn page_view(b: &mut Batch, flush: &mut Flush, m: &Model) -> Result<PageView
     } else {
         for (k, &idx) in order[..n.min(MAX_VISIBLE_CARDS)].iter().enumerate() {
             let note = &m.notes[idx];
-            let card = render_note_card(b, flush, page, note, pal)?;
+            let card = render_note_card(b, flush, page, note, pal, m.settings.exp_labels)?;
             v.cards[k] = card;
             v.note_ids[k] = note.id;
             v.count = k + 1;
@@ -336,6 +342,10 @@ pub struct HomeView {
     pub filter_pinned: Obj,
     pub filter_lists: Obj,
     pub settings_btn: Obj,
+    pub search_btn: Obj,
+    pub clear_search_btn: Obj,
+    pub label_filter_btn: Obj,
+    pub filter_archived: Obj,
     pub back_page_btn: Obj,
     pub cards: [Obj; MAX_VISIBLE_CARDS],
     pub note_ids: [u16; MAX_VISIBLE_CARDS],
@@ -353,6 +363,10 @@ impl HomeView {
             filter_pinned: ROOT,
             filter_lists: ROOT,
             settings_btn: ROOT,
+            search_btn: ROOT,
+            clear_search_btn: ROOT,
+            label_filter_btn: ROOT,
+            filter_archived: ROOT,
             back_page_btn: ROOT,
             cards: [ROOT; MAX_VISIBLE_CARDS],
             note_ids: [0; MAX_VISIBLE_CARDS],
@@ -366,9 +380,12 @@ pub fn home_view(
     flush: &mut Flush,
     m: &Model,
     filter: Filter,
+    label_filter: NoteLabel,
+    search: &str,
     on_page: bool,
 ) -> Result<HomeView, LvError> {
-    let pal = m.settings.palette();
+    let s = m.settings;
+    let pal = s.palette();
     room(b, flush)?;
     let page = scroll_root(b, pal)?;
     page_title(b, page, "Notes", pal.accent)?;
@@ -410,6 +427,83 @@ pub fn home_view(
     let (filter_lists, _) = filter_btn(b, "Lists", 88, filter == Filter::Lists)?;
     let (settings_btn, _) = pill_btn(b, frow, 80, 38, "Cfg", pal.surface, pal.surface_pressed, pal.text, F24)?;
 
+    let mut search_btn = ROOT;
+    let mut clear_search_btn = ROOT;
+    let mut label_filter_btn = ROOT;
+    let mut filter_archived = ROOT;
+
+    // Optional Experimental toolbar: [Find] [Lbl:All] [Arch]
+    if s.exp_search || s.exp_labels || s.exp_archive {
+        room(b, flush)?;
+        let erow = row_container(b, page, 346, 42, 8)?;
+        if s.exp_search {
+            let active = !search.trim().is_empty();
+            let (btn, _) = pill_btn(
+                b,
+                erow,
+                96,
+                38,
+                "Find",
+                if active { pal.accent } else { pal.surface },
+                pal.surface_pressed,
+                if active { pal.accent_fg } else { pal.text },
+                F24,
+            )?;
+            search_btn = btn;
+        }
+        if s.exp_labels {
+            let active = label_filter != NoteLabel::None;
+            let (btn, _) = pill_btn(
+                b,
+                erow,
+                114,
+                38,
+                label_filter.filter_pill(),
+                if active { pal.accent } else { pal.surface },
+                pal.surface_pressed,
+                if active { pal.accent_fg } else { pal.text },
+                F24,
+            )?;
+            label_filter_btn = btn;
+        }
+        if s.exp_archive {
+            let active = filter == Filter::Archived;
+            let (btn, _) = pill_btn(
+                b,
+                erow,
+                96,
+                38,
+                "Arch",
+                if active { pal.accent } else { pal.surface },
+                pal.surface_pressed,
+                if active { pal.accent_fg } else { pal.muted },
+                F24,
+            )?;
+            filter_archived = btn;
+        }
+    }
+
+    let active_search = if s.exp_search { search.trim() } else { "" };
+    if !active_search.is_empty() {
+        room(b, flush)?;
+        let mut chip = StrBuf::<40>::new();
+        chip.push_str("Search: ");
+        chip.push_str(active_search);
+        chip.push_str("  x");
+        let (btn, _) = pill_btn(
+            b,
+            page,
+            340,
+            40,
+            chip.as_str(),
+            pal.surface,
+            pal.danger,
+            pal.accent,
+            F24,
+        )?;
+        clear_search_btn = btn;
+    }
+
     let mut v = HomeView {
         root: page,
         new_note_btn,
@@ -419,19 +513,29 @@ pub fn home_view(
         filter_pinned,
         filter_lists,
         settings_btn,
+        search_btn,
+        clear_search_btn,
+        label_filter_btn,
+        filter_archived,
         back_page_btn: ROOT,
         cards: [ROOT; MAX_VISIBLE_CARDS],
         note_ids: [0; MAX_VISIBLE_CARDS],
         count: 0,
     };
 
-    let (order, n) = m.filtered_indices(filter);
+    let active_label = if s.exp_labels { label_filter } else { NoteLabel::None };
+    let (order, n) = m.query_indices(filter, active_label, active_search);
     if n == 0 {
         room(b, flush)?;
-        let (title_msg, hint_msg) = match filter {
-            Filter::All => ("No notes yet", "Tap + Note, + List, or Tmpl above"),
-            Filter::Pinned => ("No pinned notes", "Open a note and tap Pin to keep it here"),
-            Filter::Lists => ("No checklists", "Tap + List or Tmpl to create one"),
+        let (title_msg, hint_msg) = if !active_search.is_empty() {
+            ("No matches", "Tap the Search chip above to clear")
+        } else {
+            match filter {
+                Filter::All => ("No notes yet", "Tap + Note, + List, or Tmpl above"),
+                Filter::Pinned => ("No pinned notes", "Open a note and tap Pin to keep it here"),
+                Filter::Lists => ("No checklists", "Tap + List or Tmpl to create one"),
+                Filter::Archived => ("No archived notes", "Open a note and tap Archive"),
+            }
         };
         let msg = b.create(Class::Label, page)?;
         b.size(msg, 320, CONTENT)?;
@@ -450,7 +554,7 @@ pub fn home_view(
     } else {
         for (k, &idx) in order[..n.min(MAX_VISIBLE_CARDS)].iter().enumerate() {
             let note = &m.notes[idx];
-            let card = render_note_card(b, flush, page, note, pal)?;
+            let card = render_note_card(b, flush, page, note, pal, m.settings.exp_labels)?;
             v.cards[k] = card;
             v.note_ids[k] = note.id;
             v.count = k + 1;
@@ -615,6 +719,7 @@ pub struct SettingsView {
     pub templates_btn: Obj,
     pub reset_tmpl_btn: Obj,
     pub clear_notes_btn: Obj,
+    pub version_card: Obj,
     pub back_btn: Obj,
 }
 
@@ -719,19 +824,22 @@ pub fn settings_view(b: &mut Batch, flush: &mut Flush, m: &Model) -> Result<Sett
     let (reset_tmpl_btn, _) = pill_btn(b, mrow, 162, 46, "Reset Tpls", pal.surface, pal.surface_pressed, pal.text, F24)?;
     let (clear_notes_btn, _) = pill_btn(b, mrow, 162, 46, "Clear All", pal.danger, pal.danger_pressed, WHITE, F24)?;
 
-    // Storage & Version card
+    // Storage & Version card (tap 5x to open Experimental Features!)
     room(b, flush)?;
     let vcard = b.create(Class::Obj, page)?;
     b.size(vcard, CARD_W, CONTENT)?;
     b.style(vcard, Prop::BgColor, 0, pal.surface)?;
     b.style(vcard, Prop::BgOpa, 0, 255)?;
+    b.style(vcard, Prop::BgColor, PRESSED, pal.surface_pressed)?;
+    b.style(vcard, Prop::BgOpa, PRESSED, 255)?;
     b.style(vcard, Prop::Radius, 0, 20)?;
     b.style(vcard, Prop::BorderWidth, 0, 0)?;
     b.style(vcard, Prop::PadTop, 0, 12)?;
     b.style(vcard, Prop::PadBottom, 0, 12)?;
     b.style(vcard, Prop::PadRow, 0, 4)?;
     b.flex(vcard, Flow::Column, FlexAlign::Center, FlexAlign::Center, FlexAlign::Center)?;
-    b.flags(vcard, &[], &[Flag::Clickable, Flag::Scrollable])?;
+    b.flags(vcard, &[], &[Flag::Scrollable])?;
+    b.events(vcard, &[Ev::Clicked])?;
 
     let mut v1 = StrBuf::<32>::new();
     v1.push_str("notes v");
@@ -741,6 +849,7 @@ pub fn settings_view(b: &mut Batch, flush: &mut Flush, m: &Model) -> Result<Sett
     b.style(l1, Prop::TextFont, 0, F24 as i32)?;
     b.style(l1, Prop::TextColor, 0, pal.text)?;
     b.text(l1, v1.as_str())?;
+    b.flags(l1, &[], &[Flag::Clickable, Flag::Scrollable])?;
 
     let used_kb10 = (m.encoded_len() * 10) / 1024;
     let mut v2 = StrBuf::<48>::new();
@@ -758,6 +867,7 @@ pub fn settings_view(b: &mut Batch, flush: &mut Flush, m: &Model) -> Result<Sett
     b.style(l2, Prop::TextFont, 0, F24 as i32)?;
     b.style(l2, Prop::TextColor, 0, pal.muted)?;
     b.text(l2, v2.as_str())?;
+    b.flags(l2, &[], &[Flag::Clickable, Flag::Scrollable])?;
 
     room(b, flush)?;
     let (back_btn, _) = pill_btn(b, page, 160, 48, "Back", pal.accent, pal.accent_pressed, pal.accent_fg, F24)?;
@@ -775,8 +885,43 @@ pub fn settings_view(b: &mut Batch, flush: &mut Flush, m: &Model) -> Result<Sett
         templates_btn,
         reset_tmpl_btn,
         clear_notes_btn,
+        version_card: vcard,
         back_btn,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 2c. ExperimentalView — Hidden Toggles (Quick Search, Labels, Archive)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExperimentalView {
+    pub root: Obj,
+    pub search_btn: Obj,
+    pub labels_btn: Obj,
+    pub archive_btn: Obj,
+    pub back_btn: Obj,
+}
+
+pub fn experimental_view(
+    b: &mut Batch,
+    flush: &mut Flush,
+    m: &Model,
+) -> Result<ExperimentalView, LvError> {
+    let s = m.settings;
+    let pal = s.palette();
+    room(b, flush)?;
+    let page = scroll_root(b, pal)?;
+    page_title(b, page, "Experimental", pal.accent)?;
+
+    let search_btn = setting_row(b, flush, page, "Quick Search", if s.exp_search { "On" } else { "Off" }, pal.accent, pal)?;
+    let labels_btn = setting_row(b, flush, page, "Labels", if s.exp_labels { "On" } else { "Off" }, pal.accent, pal)?;
+    let archive_btn = setting_row(b, flush, page, "Archive", if s.exp_archive { "On" } else { "Off" }, pal.accent, pal)?;
+
+    room(b, flush)?;
+    let (back_btn, _) = pill_btn(b, page, 160, 48, "Back", pal.accent, pal.accent_pressed, pal.accent_fg, F24)?;
+    b.flags(page, &[], &[Flag::Hidden])?;
+    Ok(ExperimentalView { root: page, search_btn, labels_btn, archive_btn, back_btn })
 }
 
 // ---------------------------------------------------------------------------
@@ -792,6 +937,8 @@ pub struct NoteView {
     pub color_btn: Obj,
     pub pin_btn: Obj,
     pub convert_btn: Obj,
+    pub label_btn: Obj,
+    pub archive_btn: Obj,
     pub save_tmpl_btn: Obj,
     pub back_btn: Obj,
     pub delete_btn: Obj,
@@ -817,6 +964,8 @@ impl NoteView {
             color_btn: ROOT,
             pin_btn: ROOT,
             convert_btn: ROOT,
+            label_btn: ROOT,
+            archive_btn: ROOT,
             save_tmpl_btn: ROOT,
             back_btn: ROOT,
             delete_btn: ROOT,
@@ -1107,6 +1256,25 @@ pub fn note_view(
     let conv_lbl = if note.kind == NoteKind::Text { "To List" } else { "To Note" };
     let (convert_btn, _) = pill_btn(b, r2, 158, 52, conv_lbl, pal.surface, pal.surface_pressed, pal.text, F24)?;
 
+    if settings.exp_labels || settings.exp_archive {
+        room(b, flush)?;
+        let rexp = row_container(b, page, 340, 56, 12)?;
+        if settings.exp_labels {
+            let mut llbl = StrBuf::<20>::new();
+            llbl.push_str("Lbl: ");
+            llbl.push_str(note.label.name());
+            let w = if settings.exp_archive { 158 } else { 240 };
+            let (lbtn, _) = pill_btn(b, rexp, w, 50, llbl.as_str(), pal.surface, pal.surface_pressed, accent, F24)?;
+            v.label_btn = lbtn;
+        }
+        if settings.exp_archive {
+            let albl = if note.archived { "Unarch" } else { "Archive" };
+            let w = if settings.exp_labels { 158 } else { 240 };
+            let (abtn, _) = pill_btn(b, rexp, w, 50, albl, pal.surface, pal.surface_pressed, pal.text, F24)?;
+            v.archive_btn = abtn;
+        }
+    }
+
     room(b, flush)?;
     let (save_tmpl_btn, _) = pill_btn(b, page, 240, 46, "+ Save as Tpl", pal.surface, pal.surface_pressed, accent, F24)?;
 
@@ -1337,6 +1505,8 @@ pub enum EditMode {
     ChecklistItem,
     /// Editing an existing checklist item.
     EditChecklistItem,
+    /// Quick search query for HomeView.
+    SearchQuery,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1502,10 +1672,14 @@ pub fn keyboard_view(
             b.align(cx, Align::Center, 100, -162)?;
             (tt, ttl, tb, tbl, cx)
         }
-        EditMode::ChecklistTitle | EditMode::ChecklistItem | EditMode::EditChecklistItem => {
+        EditMode::ChecklistTitle
+        | EditMode::ChecklistItem
+        | EditMode::EditChecklistItem
+        | EditMode::SearchQuery => {
             let heading = match mode {
                 EditMode::ChecklistTitle => "Checklist Title",
                 EditMode::ChecklistItem => "New Item",
+                EditMode::SearchQuery => "Search Notes",
                 _ => "Edit Item",
             };
             let h = b.create(Class::Label, page)?;
@@ -1648,6 +1822,7 @@ pub fn update_preview(b: &mut Batch, kv: &KeyboardView, mode: EditMode, text: &s
             EditMode::TextNote(EditField::Title) | EditMode::ChecklistTitle => "Type title...",
             EditMode::TextNote(EditField::Body) => "Type note...",
             EditMode::ChecklistItem | EditMode::EditChecklistItem => "Type item...",
+            EditMode::SearchQuery => "Type search...",
         };
         b.style(kv.preview, Prop::TextColor, 0, kv.pal.muted)?;
         b.text(kv.preview, hint)
@@ -1760,30 +1935,38 @@ mod tests {
             m.notes[idx].set_text_body("Some body content to preview");
         }
 
-        for &(light_mode, accent_color, large_text) in &[
-            (false, NoteColor::Amber, false),
-            (true, NoteColor::Sky, true),
+        for &(light_mode, accent_color, large_text, exp_all) in &[
+            (false, NoteColor::Amber, false, false),
+            (true, NoteColor::Sky, true, true),
         ] {
             m.settings.light_mode = light_mode;
             m.settings.accent_color = accent_color;
             m.settings.large_text = large_text;
+            m.settings.exp_search = exp_all;
+            m.settings.exp_labels = exp_all;
+            m.settings.exp_archive = exp_all;
             let pal = m.settings.palette();
 
             let pv = run_validated(&mut t, &mut b, |b, f| page_view(b, f, &m));
             assert_eq!(pv.count, m.count.min(MAX_VISIBLE_CARDS));
             run_validated(&mut t, &mut b, |b, _| leave(b, pv.root));
 
-            // 1. HomeView (all filters, on_page = true with worst-case pinned notes)
-            for flt in [Filter::All, Filter::Pinned, Filter::Lists] {
-                let hv = run_validated(&mut t, &mut b, |b, f| home_view(b, f, &m, flt, true));
+            // 1. HomeView (all filters, on_page = true with worst-case pinned notes + active search + experimental bar)
+            let search = if exp_all { "Extra" } else { "" };
+            for flt in [Filter::All, Filter::Pinned, Filter::Lists, Filter::Archived] {
+                let hv = run_validated(&mut t, &mut b, |b, f| {
+                    home_view(b, f, &m, flt, NoteLabel::None, search, true)
+                });
                 run_validated(&mut t, &mut b, |b, _| leave(b, hv.root));
             }
 
-            // 2. TemplateView & SettingsView
+            // 2. TemplateView, SettingsView & ExperimentalView
             let tv = run_validated(&mut t, &mut b, |b, f| template_view(b, f, &m));
             run_validated(&mut t, &mut b, |b, _| leave(b, tv.root));
             let sv = run_validated(&mut t, &mut b, |b, f| settings_view(b, f, &m));
             run_validated(&mut t, &mut b, |b, _| leave(b, sv.root));
+            let ev = run_validated(&mut t, &mut b, |b, f| experimental_view(b, f, &m));
+            run_validated(&mut t, &mut b, |b, _| leave(b, ev.root));
 
             // 3. Text NoteView with maximum 240-byte body
             let mut long_note = Note::empty();
