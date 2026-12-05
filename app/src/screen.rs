@@ -736,7 +736,7 @@ pub fn settings_view(b: &mut Batch, flush: &mut Flush, m: &Model) -> Result<Sett
     let mut v1 = StrBuf::<32>::new();
     v1.push_str("notes v");
     v1.push_str(APP_VERSION);
-    v1.push_str(" (ABI 1.3)");
+    v1.push_str(" (PRE-RELEASE)");
     let l1 = b.create(Class::Label, vcard)?;
     b.style(l1, Prop::TextFont, 0, F24 as i32)?;
     b.style(l1, Prop::TextColor, 0, pal.text)?;

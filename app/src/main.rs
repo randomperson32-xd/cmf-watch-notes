@@ -448,8 +448,7 @@ mod device {
 
         fn start_new_note(&mut self) {
             self.draft.clear();
-            let pal = self.model.settings.palette();
-            let accent = pal.card_accent(self.model.settings.default_color);
+            let accent = self.model.settings.palette().accent;
             self.show_keyboard(
                 EditTarget::NewTextNote,
                 EditMode::TextNote(EditField::Title),
@@ -459,8 +458,7 @@ mod device {
 
         fn start_new_checklist(&mut self) {
             self.draft.clear();
-            let pal = self.model.settings.palette();
-            let accent = pal.card_accent(self.model.settings.default_color);
+            let accent = self.model.settings.palette().accent;
             self.show_keyboard(EditTarget::NewChecklist, EditMode::ChecklistTitle, accent);
         }
 
@@ -681,8 +679,7 @@ mod device {
                         self.show_home();
                     } else if h == v.new_tmpl_btn.0 {
                         self.draft.clear();
-                        let pal = self.model.settings.palette();
-                        let accent = pal.card_accent(self.model.settings.default_color);
+                        let accent = self.model.settings.palette().accent;
                         self.show_keyboard(EditTarget::NewTemplate, EditMode::TextNote(EditField::Title), accent);
                     } else if let Some(i) = v.remove_btns[..v.count].iter().position(|o| o.0 == h) {
                         if self.model.remove_template(i) {
