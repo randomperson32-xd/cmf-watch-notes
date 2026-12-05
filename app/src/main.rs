@@ -25,8 +25,8 @@ mod device {
         Filter, Model, NoteColor, NoteKind, StrBuf, BLOB_MAX, BODY_MAX, ITEM_MAX, TITLE_MAX,
     };
     use crate::screen::{
-        self, ColorView, ConfirmView, EditField, EditMode, HomeView, KeyAction, KeyboardView,
-        NoteView, PageView, SettingsView, TemplateView, CLICKED, LONG_PRESSED,
+        self, ColorView, ConfirmAction, ConfirmView, EditField, EditMode, HomeView, KeyAction,
+        KeyboardView, NoteView, PageView, SettingsView, TemplateView, CLICKED, LONG_PRESSED,
     };
     use cmf_wp2_app::lv::{Batch, Lv, Obj, ROOT};
     use cmf_wp2_app::{Api, Column, BUTTON, LV, PAUSE, RESUME};
@@ -395,24 +395,33 @@ mod device {
             }
         }
 
-        fn show_confirm(&mut self, id: u16) {
+        fn show_confirm(&mut self, action: ConfirmAction, detail: &str) {
             self.set_screen_awake(false);
-            let Some(idx) = self.model.find(id) else {
-                self.show_home();
-                return;
-            };
-            let note = self.model.notes[idx];
             let pal = self.model.settings.palette();
             let lv = self.lv;
             let mut flush = |b: &mut Batch| b.submit(&lv);
             let old = self.root();
             let res = screen::leave(&mut self.b, old)
-                .and_then(|_| screen::confirm_view(&mut self.b, &mut flush, &note, pal))
+                .and_then(|_| screen::confirm_view(&mut self.b, &mut flush, action, detail, pal))
                 .and_then(|v| self.b.submit(&lv).map(|_| v));
             match res {
                 Ok(v) => self.view = View::Confirm(v),
-                Err(_) => self.show_note(id),
+                Err(_) => match action {
+                    ConfirmAction::DeleteNote(id) => self.show_note(id),
+                    ConfirmAction::ClearAllNotes | ConfirmAction::ResetTemplates => {
+                        self.show_settings()
+                    }
+                },
             }
+        }
+
+        fn show_confirm_delete(&mut self, id: u16) {
+            let Some(idx) = self.model.find(id) else {
+                self.show_home();
+                return;
+            };
+            let note = self.model.notes[idx];
+            self.show_confirm(ConfirmAction::DeleteNote(id), note.display_title());
         }
 
         fn show_keyboard(&mut self, target: EditTarget, mode: EditMode, accent: i32) {
@@ -744,15 +753,12 @@ mod device {
                     } else if h == v.templates_btn.0 {
                         self.show_templates();
                     } else if h == v.reset_tmpl_btn.0 {
-                        self.model.init_default_templates();
-                        self.buzz();
-                        self.save();
-                        self.show_settings();
+                        self.show_confirm(
+                            ConfirmAction::ResetTemplates,
+                            "Restore default templates?",
+                        );
                     } else if h == v.clear_notes_btn.0 {
-                        self.model.clear_all_notes();
-                        self.buzz();
-                        self.save();
-                        self.show_settings();
+                        self.show_confirm(ConfirmAction::ClearAllNotes, "Delete all saved notes?");
                     }
                 }
                 View::Note(v) => {
@@ -780,7 +786,7 @@ mod device {
                     } else if h == v.back_btn.0 {
                         self.leave_note_view();
                     } else if h == v.delete_btn.0 {
-                        self.show_confirm(v.note_id);
+                        self.show_confirm_delete(v.note_id);
                     } else if v.add_item_btn != ROOT && h == v.add_item_btn.0 {
                         self.start_add_item(v.note_id);
                     } else if v.clear_done_btn != ROOT && h == v.clear_done_btn.0 {
@@ -833,13 +839,34 @@ mod device {
                 }
                 View::Confirm(v) => {
                     if h == v.cancel_btn.0 {
-                        self.show_note(v.note_id);
-                    } else if h == v.confirm_btn.0 {
-                        if self.model.delete_note(v.note_id) {
-                            self.buzz();
-                            self.save();
+                        match v.action {
+                            ConfirmAction::DeleteNote(id) => self.show_note(id),
+                            ConfirmAction::ClearAllNotes | ConfirmAction::ResetTemplates => {
+                                self.show_settings()
+                            }
                         }
-                        self.leave_note_view();
+                    } else if h == v.confirm_btn.0 {
+                        match v.action {
+                            ConfirmAction::DeleteNote(id) => {
+                                if self.model.delete_note(id) {
+                                    self.buzz();
+                                    self.save();
+                                }
+                                self.leave_note_view();
+                            }
+                            ConfirmAction::ClearAllNotes => {
+                                self.model.clear_all_notes();
+                                self.buzz();
+                                self.save();
+                                self.show_settings();
+                            }
+                            ConfirmAction::ResetTemplates => {
+                                self.model.init_default_templates();
+                                self.buzz();
+                                self.save();
+                                self.show_settings();
+                            }
+                        }
                     }
                 }
                 View::Keyboard { view, target, mut mode, mut shift, mut symbols } => {
@@ -976,7 +1003,12 @@ mod device {
                     false
                 }
                 View::Confirm(v) => {
-                    self.show_note(v.note_id);
+                    match v.action {
+                        ConfirmAction::DeleteNote(id) => self.show_note(id),
+                        ConfirmAction::ClearAllNotes | ConfirmAction::ResetTemplates => {
+                            self.show_settings()
+                        }
+                    }
                     false
                 }
                 View::Keyboard { target, .. } => {

@@ -1258,13 +1258,20 @@ pub fn color_view(
 }
 
 // ---------------------------------------------------------------------------
-// 5. ConfirmView — Delete Confirmation
+// 5. ConfirmView — Destructive Action Confirmation
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmAction {
+    DeleteNote(u16),
+    ClearAllNotes,
+    ResetTemplates,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ConfirmView {
     pub root: Obj,
-    pub note_id: u16,
+    pub action: ConfirmAction,
     pub confirm_btn: Obj,
     pub cancel_btn: Obj,
 }
@@ -1272,17 +1279,24 @@ pub struct ConfirmView {
 pub fn confirm_view(
     b: &mut Batch,
     flush: &mut Flush,
-    note: &Note,
+    action: ConfirmAction,
+    detail: &str,
     pal: UiPalette,
 ) -> Result<ConfirmView, LvError> {
     room(b, flush)?;
     let page = fixed_root(b, pal)?;
 
+    let (heading, confirm_lbl) = match action {
+        ConfirmAction::DeleteNote(_) => ("Delete note?", "Delete"),
+        ConfirmAction::ClearAllNotes => ("Clear all notes?", "Clear"),
+        ConfirmAction::ResetTemplates => ("Reset templates?", "Reset"),
+    };
+
     let title = b.create(Class::Label, page)?;
     b.size(title, 320, 40)?;
     b.style(title, Prop::TextAlign, 0, 2)?;
     b.style(title, Prop::TextColor, 0, pal.card_accent(NoteColor::Coral))?;
-    b.text(title, "Delete note?")?;
+    b.text(title, heading)?;
     b.align(title, Align::TopMid, 0, 72)?;
 
     let name = b.create(Class::Label, page)?;
@@ -1290,17 +1304,17 @@ pub fn confirm_view(
     b.long_mode(name, LongMode::Wrap)?;
     b.style(name, Prop::TextAlign, 0, 2)?;
     b.style(name, Prop::TextColor, 0, pal.text)?;
-    b.text(name, note.display_title())?;
+    b.text(name, detail)?;
     b.align(name, Align::TopMid, 0, 148)?;
 
     room(b, flush)?;
     let (cancel_btn, _) = pill_btn(b, page, 156, 74, "Cancel", pal.surface, pal.surface_pressed, pal.text, stock::FONT)?;
     b.align(cancel_btn, Align::TopMid, -88, 286)?;
-    let (confirm_btn, _) = pill_btn(b, page, 156, 74, "Delete", pal.danger, pal.danger_pressed, WHITE, stock::FONT)?;
+    let (confirm_btn, _) = pill_btn(b, page, 156, 74, confirm_lbl, pal.danger, pal.danger_pressed, WHITE, stock::FONT)?;
     b.align(confirm_btn, Align::TopMid, 88, 286)?;
 
     b.flags(page, &[], &[Flag::Hidden])?;
-    Ok(ConfirmView { root: page, note_id: note.id, confirm_btn, cancel_btn })
+    Ok(ConfirmView { root: page, action, confirm_btn, cancel_btn })
 }
 
 // ---------------------------------------------------------------------------
@@ -1795,11 +1809,17 @@ mod tests {
             run_validated(&mut t, &mut b, |b, _| refresh_check_item(b, &clv, &cl, 0, pal));
             run_validated(&mut t, &mut b, |b, _| leave(b, clv.root));
 
-            // 5. ColorView & ConfirmView
+            // 5. ColorView & ConfirmView (all actions)
             let cv = run_validated(&mut t, &mut b, |b, f| color_view(b, f, &cl, pal));
             run_validated(&mut t, &mut b, |b, _| leave(b, cv.root));
-            let cfv = run_validated(&mut t, &mut b, |b, f| confirm_view(b, f, &cl, pal));
-            run_validated(&mut t, &mut b, |b, _| leave(b, cfv.root));
+            for (act, det) in [
+                (ConfirmAction::DeleteNote(cl.id), cl.display_title()),
+                (ConfirmAction::ClearAllNotes, "Delete all saved notes?"),
+                (ConfirmAction::ResetTemplates, "Restore default templates?"),
+            ] {
+                let cfv = run_validated(&mut t, &mut b, |b, f| confirm_view(b, f, act, det, pal));
+                run_validated(&mut t, &mut b, |b, _| leave(b, cfv.root));
+            }
 
             // 6. KeyboardView (TextNote + EditChecklistItem)
             let kv = run_validated(&mut t, &mut b, |b, f| {
