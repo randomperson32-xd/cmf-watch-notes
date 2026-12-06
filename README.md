@@ -1,8 +1,10 @@
 # cmf-watch-notes
 A Notes application for the CMF Watch Pro 2
 
-![screenshot](/app/screenshot/edit.png)
-![screenshot](/app/screenshot/home.png)
+<p align="center">
+  <img src="/app/screenshot/edit.png" width="260" alt="Edit Note screen" />
+  <img src="/app/screenshot/home.png" width="260" alt="Notes Home screen" />
+</p>
 
 ## Features
 
