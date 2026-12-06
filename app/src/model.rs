@@ -1064,7 +1064,7 @@ impl Model {
         }
     }
 
-    /// Seeds the 4 default editable templates (Todo, Shopping, Meeting, Remember).
+    /// Seeds the 3 default editable templates (Todo, Shopping, Remember).
     pub fn init_default_templates(&mut self) {
         self.template_count = 0;
         let mut t0 = Note::empty();
@@ -1086,19 +1086,12 @@ impl Model {
 
         let mut t2 = Note::empty();
         t2.kind = NoteKind::Text;
-        t2.color = NoteColor::Amber;
-        t2.set_title("Meeting");
-        t2.set_text_body("notes: ");
+        t2.color = NoteColor::Coral;
+        t2.pinned = true;
+        t2.set_title("Remember");
         self.templates[2] = t2;
 
-        let mut t3 = Note::empty();
-        t3.kind = NoteKind::Text;
-        t3.color = NoteColor::Coral;
-        t3.pinned = true;
-        t3.set_title("Remember");
-        self.templates[3] = t3;
-
-        self.template_count = 4;
+        self.template_count = 3;
     }
 
     pub fn create_from_user_template(&mut self, tmpl_idx: usize) -> Option<usize> {
@@ -2037,18 +2030,18 @@ mod tests {
 
         // Editable user templates (default seeding, create from template, custom add, save as tpl, remove, round-trip)
         m.init_default_templates();
-        assert_eq!(m.template_count, 4);
-        for i in 0..4 {
+        assert_eq!(m.template_count, 3);
+        for i in 0..3 {
             let idx = m.create_from_user_template(i).unwrap();
             assert!(!m.notes[idx].title().is_empty());
         }
-        assert_eq!(m.count, 7);
+        assert_eq!(m.count, 6);
         assert!(m.add_custom_template(NoteKind::Text, NoteColor::Lavender, "Standup", "Yesterday / Today"));
-        assert_eq!(m.template_count, 5);
+        assert_eq!(m.template_count, 4);
         assert!(m.save_note_as_template(list_id));
-        assert_eq!(m.template_count, 6);
-        assert!(m.remove_template(0));
         assert_eq!(m.template_count, 5);
+        assert!(m.remove_template(0));
+        assert_eq!(m.template_count, 4);
 
         // Settings round-trip with separate accent_color & default_color + Light mode palette
         m.settings.light_mode = true;
