@@ -1,7 +1,7 @@
 //! Pure `no_std` data model for the `notes` watch app: sticky notes, checklists, Keep-style AMOLED colors,
 //! first-launch demo seeding, and compact variable-length persistence inside the watch's 4096-byte storage limit.
 
-pub const APP_VERSION: &str = "0.3.0";
+pub const APP_VERSION: &str = "0.3.1";
 /// Watch persistent storage ceiling (`docs/abi-1.1.md`).
 pub const BLOB_MAX: usize = 4096;
 /// Maximum number of notes held in memory and persisted.
@@ -245,7 +245,57 @@ pub enum Filter {
     Archived,
 }
 
-/// Fixed-capacity UTF-8 scratch string (no heap).
+/// Trims leading and trailing ASCII whitespace without pulling in Unicode whitespace tables.
+#[inline(never)]
+pub fn trim_ascii(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &s[start..end]
+}
+
+#[inline(never)]
+fn buf_push_str(buf: &mut [u8], len: &mut usize, s: &str) {
+    let avail = buf.len().saturating_sub(*len);
+    let n = floor_char_boundary(s, avail);
+    buf[*len..*len + n].copy_from_slice(&s.as_bytes()[..n]);
+    *len += n;
+}
+
+#[inline(never)]
+fn buf_push_byte(buf: &mut [u8], len: &mut usize, b: u8) {
+    if *len < buf.len() {
+        buf[*len] = b;
+        *len += 1;
+    }
+}
+
+#[inline(never)]
+fn buf_push_usize(buf: &mut [u8], len: &mut usize, mut v: usize) {
+    let mut digits = [0u8; 10];
+    let mut n = 0;
+    if v == 0 {
+        buf_push_byte(buf, len, b'0');
+        return;
+    }
+    while v > 0 && n < digits.len() {
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        buf_push_byte(buf, len, digits[n]);
+    }
+}
+
+/// Fixed-capacity UTF-8 scratch string (no heap, single non-generic implementation).
 #[derive(Clone, Copy)]
 pub struct StrBuf<const N: usize> {
     buf: [u8; N],
@@ -261,40 +311,24 @@ impl<const N: usize> StrBuf<N> {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
 
+    #[inline(always)]
     pub fn push_str(&mut self, s: &str) {
-        let avail = N.saturating_sub(self.len);
-        let n = floor_char_boundary(s, avail);
-        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
-        self.len += n;
+        buf_push_str(&mut self.buf, &mut self.len, s);
     }
 
+    #[inline(always)]
     pub fn push_byte(&mut self, b: u8) {
-        if self.len < N {
-            self.buf[self.len] = b;
-            self.len += 1;
-        }
+        buf_push_byte(&mut self.buf, &mut self.len, b);
     }
 
-    pub fn push_usize(&mut self, mut v: usize) {
-        let mut digits = [0u8; 10];
-        let mut n = 0;
-        if v == 0 {
-            self.push_byte(b'0');
-            return;
-        }
-        while v > 0 && n < digits.len() {
-            digits[n] = b'0' + (v % 10) as u8;
-            v /= 10;
-            n += 1;
-        }
-        while n > 0 {
-            n -= 1;
-            self.push_byte(digits[n]);
-        }
+    #[inline(always)]
+    pub fn push_usize(&mut self, v: usize) {
+        buf_push_usize(&mut self.buf, &mut self.len, v);
     }
 }
 
 /// Largest byte index `<= max` on a UTF-8 char boundary in `s`.
+#[inline(never)]
 pub fn floor_char_boundary(s: &str, max: usize) -> usize {
     let mut n = s.len().min(max);
     while n > 0 && !s.is_char_boundary(n) {
@@ -460,7 +494,7 @@ impl Note {
         if self.kind != NoteKind::Checklist {
             return false;
         }
-        let trimmed = text.trim();
+        let trimmed = trim_ascii(text);
         if trimmed.is_empty() || self.item_count() >= MAX_CHECK_ITEMS {
             return false;
         }
@@ -480,7 +514,7 @@ impl Note {
         if self.kind != NoteKind::Checklist {
             return false;
         }
-        let trimmed = text.trim();
+        let trimmed = trim_ascii(text);
         if trimmed.is_empty() {
             return false;
         }
@@ -537,7 +571,7 @@ impl Note {
         self.body_len = 0;
         let text = core::str::from_utf8(&src[..src_len]).unwrap_or("");
         for part in text.split(|c: char| c == '\n' || c == ',') {
-            let trimmed = part.trim();
+            let trimmed = trim_ascii(part);
             if !trimmed.is_empty() && !self.add_item(trimmed, false) {
                 break;
             }
@@ -636,7 +670,7 @@ impl Note {
         let mut s = StrBuf::new();
         match self.kind {
             NoteKind::Text => {
-                let body = self.text_body().trim();
+                let body = trim_ascii(self.text_body());
                 if body.is_empty() {
                     s.push_str("Empty note");
                 } else {
@@ -718,23 +752,34 @@ impl Note {
         changed
     }
 
-    /// Returns `(words, chars)` for a text note's body.
+    /// Returns `(words, chars)` for a text note's body without pulling in Unicode tables.
     pub fn word_and_char_count(&self) -> (usize, usize) {
-        let body = self.text_body();
-        let chars = body.chars().count();
-        let words = body.split_whitespace().count();
+        let mut chars = 0usize;
+        let mut words = 0usize;
+        let mut in_word = false;
+        for &b in self.text_body().as_bytes() {
+            if (b & 0xC0) != 0x80 {
+                chars += 1;
+            }
+            if b.is_ascii_whitespace() {
+                in_word = false;
+            } else if !in_word {
+                words += 1;
+                in_word = true;
+            }
+        }
         (words, chars)
     }
 
     /// Display title (falls back to `"Untitled"` if empty).
     pub fn display_title(&self) -> &str {
-        let t = self.title().trim();
+        let t = trim_ascii(self.title());
         if t.is_empty() { "Untitled" } else { t }
     }
 
     /// Case-insensitive ASCII substring match across title, text body, or checklist items.
     pub fn matches_query(&self, query: &str) -> bool {
-        let q = query.trim();
+        let q = trim_ascii(query);
         if q.is_empty() {
             return true;
         }
@@ -1017,7 +1062,7 @@ impl Model {
 
     /// Adds a custom label. Returns `false` if full, empty, or over storage budget.
     pub fn add_label(&mut self, name: &str) -> bool {
-        let trimmed = name.trim();
+        let trimmed = trim_ascii(name);
         if trimmed.is_empty() || self.label_count >= MAX_LABELS {
             return false;
         }
