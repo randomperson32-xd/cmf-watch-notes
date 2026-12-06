@@ -850,7 +850,7 @@ pub fn settings_view(b: &mut Batch, flush: &mut Flush, m: &Model) -> Result<Sett
     let mut v1 = StrBuf::<32>::new();
     v1.push_str("notes v");
     v1.push_str(APP_VERSION);
-    v1.push_str(" (PRE-RELEASE)");
+    v1.push_str(" (Experimental)");
     make_label(b, vcard, F24, pal.text, v1.as_str())?;
 
     let used_kb10 = (m.encoded_len() * 10) / 1024;

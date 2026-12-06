@@ -1,7 +1,7 @@
 //! Pure `no_std` data model for the `notes` watch app: sticky notes, checklists, Keep-style AMOLED colors,
 //! first-launch demo seeding, and compact variable-length persistence inside the watch's 4096-byte storage limit.
 
-pub const APP_VERSION: &str = "0.3.0";
+pub const APP_VERSION: &str = "0.3.1";
 /// Watch persistent storage ceiling (`docs/abi-1.1.md`).
 pub const BLOB_MAX: usize = 4096;
 /// Maximum number of notes held in memory and persisted.
