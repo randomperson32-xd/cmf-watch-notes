@@ -1175,30 +1175,16 @@ impl Model {
         self.count = 0;
     }
 
-    /// Seeds initial demo sticky notes and a checklist on first launch (when storage is empty).
+    /// Seeds the initial welcome note on first launch (when storage is empty).
     pub fn seed_demo(&mut self) {
         self.count = 0;
         self.next_id = 1;
         self.initialized = true;
 
-        if let Some(idx) = self.create_note(NoteKind::Text, NoteColor::Amber, "Welcome!") {
+        if let Some(idx) = self.create_note(NoteKind::Text, NoteColor::Amber, "Welcome to Notes!") {
             self.notes[idx].pinned = true;
             self.notes[idx].set_text_body(
-                "Tap + Note or + List to add sticky notes. Turn the crown to scroll, tap a note to edit or recolor.",
-            );
-        }
-
-        if let Some(idx) = self.create_note(NoteKind::Checklist, NoteColor::Mint, "Groceries") {
-            let n = &mut self.notes[idx];
-            n.add_item("milk", false);
-            n.add_item("coffee", true);
-            n.add_item("bread", false);
-            n.add_item("apples", false);
-        }
-
-        if let Some(idx) = self.create_note(NoteKind::Text, NoteColor::Sky, "Quick tip") {
-            self.notes[idx].set_text_body(
-                "Pin important notes to keep them at the top. Changes save locally on your watch.",
+                "Tap '+ Notes' or '+ List' to get started, Turn the crown to scroll, Tap a note to edit",
             );
         }
     }
@@ -1903,11 +1889,11 @@ mod tests {
         let mut m = Model::new();
         m.seed_demo();
         assert!(m.initialized);
-        assert_eq!(m.count, 3);
+        assert_eq!(m.count, 1);
         let (ord, n) = m.ordered_indices();
-        assert_eq!(n, 3);
+        assert_eq!(n, 1);
         // Welcome note is pinned so it must be first in display order
-        assert_eq!(m.notes[ord[0]].title(), "Welcome!");
+        assert_eq!(m.notes[ord[0]].title(), "Welcome to Notes!");
         assert!(m.notes[ord[0]].pinned);
 
         let mut blob = [0u8; BLOB_MAX];
@@ -2018,6 +2004,14 @@ mod tests {
     fn filters_templates_conversion_and_item_editing() {
         let mut m = Model::new();
         m.seed_demo();
+        if let Some(idx) = m.create_note(NoteKind::Checklist, NoteColor::Mint, "Groceries") {
+            let n = &mut m.notes[idx];
+            n.add_item("milk", false);
+            n.add_item("coffee", true);
+            n.add_item("bread", false);
+            n.add_item("apples", false);
+        }
+        let _ = m.create_note(NoteKind::Text, NoteColor::Sky, "Quick tip");
         assert_eq!(m.widget_stats(), (3, 1, 1, 4));
 
         // Filter: Pinned -> 1, Lists -> 1, All -> 3
